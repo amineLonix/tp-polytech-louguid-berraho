@@ -143,9 +143,34 @@ Chaque `ingest_silver` (upsert + désactivation) s'exécute dans une transaction
 (`BEGIN TRANSACTION` / `COMMIT`, `ROLLBACK` sur toute exception) : un jour se charge entièrement ou
 pas du tout, jamais d'état à moitié chargé si une étape échoue en cours de route.
 
-### `passengers` et `bookings`
+### `passengers` : unification EN/FR
 
-À compléter à l'étape suivante (silver passengers puis bookings).
+Deux sources, deux schémas, une seule table `silver_passengers` (`passenger_id` `PRIMARY KEY`,
+colonnes métier unifiées + `source_system` `'EN'`/`'FR'` pour la traçabilité, colonnes techniques
+habituelles). Chaque source a sa **propre** validation de schéma (`PASSENGER_EN_COLS` /
+`PASSENGER_FR_COLS`) avant toute unification.
+
+- **Renommage** : `id_passager→passenger_id`, `prenom→first_name`, `nom→last_name`,
+  `genre→gender`, `nationalite→nationality`, `date_naissance→birth_date`,
+  `date_inscription→signup_date` ; `email` est déjà nommée pareil dans les deux sources.
+- **Genre, normalisation stricte** : `Male`/`Homme → 'Male'`, `Female`/`Femme → 'Female'` ; toute
+  autre valeur fait échouer le job (pas de `ELSE NULL`) — c'est un dictionnaire fermé, pas un
+  mapping partiel.
+- **Dates, conversion stricte par source** : `pd.to_datetime(..., format=fmt, errors="raise")`
+  avec `fmt="%Y-%m-%d"` pour EN et `fmt="%d/%m/%Y"` pour FR — une date qui ne respecte pas le
+  format de sa source fait échouer le job (pas de coercition silencieuse vers `NaT`). Le résultat
+  est reformaté en ISO (`YYYY-MM-DD`) avant d'être casté en `DATE` côté SQL (même logique que
+  `flight_date`/`departure_time`/`arrival_time` sur `flights`).
+- **Collision d'identifiants** : les deux sources utilisent des séquences `passenger_id` globales
+  disjointes (cf. § 2) ; un `passenger_id` présent dans EN **et** FR le même jour est un signal de
+  corruption de la source et fait échouer le job (vérifié explicitement avant l'unification).
+- **Snapshot de comparaison** : l'union EN + FR du jour (`pd.concat`), puis exactement le même
+  algorithme upsert + désactivation (option (b), watermark, garde-fou de volume, transaction) que
+  `flights`, sur `passenger_id`.
+
+### `bookings`
+
+À compléter à l'étape suivante.
 
 ## 5. Gold : modèle en étoile, grain, colonnes calculées, agrégation
 
@@ -183,35 +208,51 @@ Une clé absente du snapshot du jour passe `is_active` à `false` et fige `delet
 qui la référencent déjà. Une clé qui réapparaît plus tard repasse `is_active = true` et
 `deleted_date = NULL` via le chemin de réactivation ci-dessus.
 
-### Idempotence : ce qui est garanti, et la limite du modèle « snapshot vs état courant »
+### Watermark : rend la comparaison « snapshot vs état courant » sûre face à l'ordre de rejeu
 
 La stratégie compare le snapshot du jour à l'état **courant** du silver plutôt qu'au fichier de la
-veille — plus robuste à un replay isolé, mais avec une conséquence testée explicitement :
+veille (plus robuste à un replay isolé du jour déjà traité), mais une étape précédente a montré
+que ce choix a une contrepartie : un snapshot plus ancien que l'état courant ne contient pas les
+clés apparues depuis, qui se retrouvent désactivées à tort. Corrigé par une table
+`pipeline_watermark(entity PRIMARY KEY, last_snapshot_date, insert_timestamp, update_timestamp)`
+(`common.py`) qui mémorise, par entité (`airports`, `flights`, `passengers`), la date du dernier
+snapshot effectivement appliqué :
 
-- **Rejouer le dernier jour traité, seul** : état strictement identique (empreinte complète,
-  `update_timestamp` compris) — vérifié par hachage de l'intégralité des deux tables avant/après.
-- **Rejouer toute la séquence (`init` + 30 jours) dans l'ordre, sur un entrepôt déjà au 30/09** :
-  l'état **métier** final est identique (mêmes lignes actives/inactives, mêmes `deleted_date`,
-  mêmes colonnes métier, `insert_timestamp` préservé — vérifié par hachage en excluant
-  `update_timestamp`) et les comptages finaux restent corrects (81/0 aéroports, 714/18 vols).
-  En revanche, `update_timestamp` n'est **pas** préservé à l'identique pour les clés apparues après
-  `init` (par exemple les vols ajoutés en cours de mois) : rejouer `init` alors que l'entrepôt est
-  déjà au 30/09 désactive transitoirement ces clés (absentes du snapshot `init`), qui sont ensuite
-  réactivées au fil du replay des jours où elles apparaissent réellement — chaque aller-retour
-  désactivation/réactivation touche `update_timestamp`, même si la valeur métier finale est
-  correcte. Ce n'est pas un bug : c'est la conséquence directe de comparer « snapshot du jour » à
-  « état courant » plutôt qu'à « snapshot du jour précédent ». Limite documentée, pas corrigée.
-- **Rejouer un jour ANCIEN après des jours plus récents** (ex. le 05/09 après avoir atteint le
-  30/09) : **corruption réelle et non auto-réparée**. Testé sur une copie du warehouse : rejouer
-  uniquement le 05/09 après le 30/09 fait passer les vols inactifs de 18 à 292, parce que le
-  snapshot du 05/09 ne contient pas les ~274 vols ajoutés entre le 6 et le 30 septembre — ils sont
-  donc vus comme « absents du snapshot » et désactivés à tort, avec `deleted_date = 2025-09-05`.
-  Contrairement au cas précédent, rien ne vient réparer cet état si le replay s'arrête là.
+- `snapshot_date > watermark` → traitement normal, puis le watermark avance à `snapshot_date` ;
+- `snapshot_date == watermark` → traitement normal (upsert + désactivation déjà idempotents) ;
+- `snapshot_date < watermark` → **le job n'ouvre même pas le fichier bronze** : avertissement
+  explicite (entité, jour demandé, watermark actuel) sur la sortie standard, **aucune écriture**,
+  retour normal de la fonction (pas d'exception) — pour que `run_month.py` continue sur les jours
+  suivants sans s'interrompre.
+- L'avancée du watermark se fait dans la **même transaction** que le chargement du jour : en cas
+  de `ROLLBACK`, le watermark ne bouge pas non plus — pas de désynchronisation entre "ce qui a été
+  chargé" et "ce que le pipeline croit avoir chargé".
+- Le watermark lui-même suit l'option (b) (`IS DISTINCT FROM` sur `last_snapshot_date`) : rejouer
+  le jour déjà au watermark ne touche pas son `update_timestamp`.
 
-  **Règle de backfill qui en découle** : ne jamais rejouer un jour isolé qui n'est pas le plus
-  récent déjà traité. Pour corriger ou rejouer une date passée, il faut rejouer **ce jour et tous
-  les jours suivants jusqu'au jour le plus récent déjà atteint**, dans l'ordre chronologique —
-  jamais un jour isolé au milieu d'une séquence déjà avancée.
+**Effet mesuré** (sur les trois mêmes scénarios qu'à l'étape précédente, désormais avec watermark) :
+- Rejouer le dernier jour traité, seul : identique à l'octet (inchangé).
+- Rejouer `init` + 30 jours dans l'ordre sur l'entrepôt déjà au 30/09 : **désormais identique à
+  l'octet, `update_timestamp` compris**, sur les trois tables (`airports`, `flights`,
+  `passengers`) — les 30 jours antérieurs au watermark sont ignorés avec avertissement (90
+  avertissements observés = 30 jours × 3 entités), seul le dernier jour est effectivement rejoué
+  (idempotent). La limite documentée à l'étape précédente a disparu.
+- Rejouer un jour ancien après des jours plus récents (05/09 après le 30/09) : **désormais un
+  no-op strict** (empreinte identique à l'octet) — un avertissement est émis, rien n'est écrit.
+  Testé directement sur `warehouse.duckdb` (plus besoin d'une copie de sécurité : c'est désormais
+  sans risque par construction).
+
+### Procédure de backfill pour corriger un jour antérieur au watermark
+
+Le watermark bloque délibérément toute réécriture d'un jour déjà dépassé — il n'existe pas de
+mécanisme pour "rouvrir" un jour ancien sans perturber les jours plus récents déjà appliqués.
+Pour corriger une erreur détectée sur un jour antérieur au watermark (ex. un mauvais fichier
+source livré le 05/09, découvert après coup) : **supprimer `warehouse.duckdb` et rejouer depuis
+`bronze/`**, qui conserve tous les CSV bruts tels que téléchargés. C'est la raison d'être de la
+couche bronze : elle rend tout l'historique rejouable depuis zéro, donc une correction ancienne
+n'exige jamais de logique de correction incrémentale — seulement un replay complet, plus coûteux
+mais toujours correct. Un correctif ciblé (patcher uniquement le jour fautif en place) n'est pas
+supporté par ce modèle et n'a pas été implémenté.
 
 ### Horodatage
 
@@ -221,41 +262,64 @@ d'une requête SQL DuckDB — vérifié). `deleted_date` = date logique du snaps
 
 ## 7. Qualité des données et contrôles
 
-### Contrôles en place (airports, flights)
+### Contrôles en place (airports, flights, passengers)
 
 - **Dérive de schéma** : `validate_columns` compare les colonnes du snapshot à une liste explicite
-  avant toute écriture — colonne manquante ou en trop ⇒ `ValueError`, rien n'est chargé (vérifié :
-  un CSV `airports` auquel il manque `country` lève l'exception et ne crée même pas le fichier
+  avant toute écriture — colonne manquante ou en trop ⇒ `ValueError`, rien n'est chargé. Pour
+  `passengers`, EN et FR ont chacune leur propre liste de colonnes attendues (vérifié : un CSV
+  `airports` auquel il manque `country` lève l'exception et ne crée même pas le fichier
   `warehouse.duckdb` s'il n'existait pas encore).
 - **Conversions de type qui échouent bruyamment** : `flight_date`/`departure_time`/`arrival_time`
-  sont converties avec `CAST` (pas `TRY_CAST`) — une valeur non convertible fait échouer tout le
-  chargement du jour plutôt que de produire un `NULL` silencieux.
-- **Unicité des clés** : `airport_id`/`flight_id` sont `PRIMARY KEY` sur les tables silver — un
-  doublon dans un même snapshot (jamais rencontré sur ce jeu de données) ferait échouer l'`INSERT`.
-- **Atomicité** : upsert + désactivation d'un jour dans une transaction explicite
-  (`BEGIN`/`COMMIT`/`ROLLBACK`) — pas d'état partiel si une étape échoue.
-- **Recette chiffrée au 30/09**, vérifiée par exécution complète (`init` + 30 jours) :
-  `airports` 81 lignes, 0 inactive, 1 modification ; `flights` 714 lignes, 18 inactives (696
-  actives). Les `deleted_date` des vols inactifs ont été recalculés indépendamment par diff
-  jour-à-jour des CSV bronze (sans repasser par le pipeline) : 0 divergence avec les 18 lignes
-  produites par `ingest_silver`. Même recoupement pour les modifications : 21 `flight_id`
-  distincts avec au moins un champ métier modifié sur le mois (diff CSV), contre 39 lignes où
-  `update_timestamp > insert_timestamp` côté pipeline — écart entièrement expliqué par les 18
-  désactivations, qui déclenchent elles aussi une mise à jour de `update_timestamp`
-  (21 modifications métier + 18 désactivations = 39).
-- **Idempotence et ordre de rejeu** : voir § 6 (empreinte avant/après replay, cas de réactivation
-  synthétique, cas de rejeu désordonné).
+  (`flights`) et `birth_date`/`signup_date` (`passengers`) sont converties en mode strict — `CAST`
+  côté SQL pour `flights` (jamais `TRY_CAST`), `pd.to_datetime(..., format=fmt, errors="raise")`
+  avec un format explicite **par source** pour `passengers` — une valeur non convertible fait
+  échouer tout le chargement du jour plutôt que de produire un `NULL` silencieux (vérifié : une
+  date FR au format ISO au lieu de `DD/MM/YYYY` lève l'exception).
+- **Valeurs catégorielles fermées** : le genre (`passengers`) est normalisé via un dictionnaire
+  fermé (`Male`/`Homme → 'Male'`, `Female`/`Femme → 'Female'`) ; toute autre valeur fait échouer
+  le job (vérifié : `'Other'` lève l'exception, aucune ligne écrite).
+- **Cohérence inter-sources** : un `passenger_id` présent à la fois dans `passengers_en` et
+  `passengers_fr` le même jour fait échouer le job (vérifié) — les deux sources ont des séquences
+  d'identifiants globales censées être disjointes.
+- **Garde-fou de volume** (`common.check_deactivation_ratio`, mutualisé) : avant d'appliquer un
+  snapshot, si la proportion de lignes actuellement actives qui seraient désactivées dépasse
+  `MAX_DEACTIVATION_RATIO = 20 %`, le job échoue sans rien écrire. Seuil choisi par rapport au
+  pire cas observé sur l'exploration (très inférieur à 20 % sur un seul jour, toutes entités
+  confondues) : large marge pour le trafic normal, mais bloque un fichier vide ou quasi vide (qui
+  désactiverait la quasi-totalité des lignes actives). Vérifié : un snapshot FR réduit à l'en-tête
+  (0 ligne) après un jour normal (1 passager FR actif) désactiverait 100 % des FR actifs → rejeté,
+  aucune ligne modifiée.
+- **Unicité des clés** : `airport_id`/`flight_id`/`passenger_id` sont `PRIMARY KEY` sur les tables
+  silver.
+- **Atomicité** : upsert + désactivation + avancée du watermark d'un jour dans une transaction
+  explicite (`BEGIN`/`COMMIT`/`ROLLBACK`) — pas d'état partiel si une étape échoue.
+- **Watermark** (cf. § 6) : un jour antérieur au dernier traité est ignoré avec avertissement,
+  jamais appliqué à l'état courant.
+- **Recette chiffrée au 30/09**, vérifiée par exécution complète (`init` + 30 jours) : `airports`
+  81/0 inactive ; `flights` 714/18 inactives ; `passengers_en` 1 124/5 inactives ; `passengers_fr`
+  1 097/2 inactives. Les `deleted_date` et les modifications ont été recalculés indépendamment par
+  diff jour-à-jour des CSV bronze (sans repasser par le pipeline) : 0 divergence. Détail des
+  modifications, pipeline vs diff CSV (l'écart s'explique entièrement par les désactivations, qui
+  touchent elles aussi `update_timestamp`) :
 
-### Non couvert à ce stade (hors scope de l'étape silver airports/flights)
+  | Entité | Modifications métier (diff CSV) | Désactivations | `update_timestamp > insert_timestamp` (pipeline) |
+  |---|---|---|---|
+  | `flights` | 21 | 18 | 39 |
+  | `passengers_en` | 6 (email) | 5 | 11 |
+  | `passengers_fr` | 5 (2 nom + 3 nationalité) | 2 | 7 |
 
-- Contrôle de volume (fichier vide ou anormalement petit) : pas encore de seuil explicite — à
-  envisager si le pipeline doit un jour détecter un export source tronqué.
-- Intégrité référentielle des réservations vers vols/passagers/aéroports : nécessite `bookings` et
-  `passengers`, traitée à l'étape silver correspondante.
+- **Idempotence et ordre de rejeu** : voir § 6 (empreinte avant/après replay, watermark, cas de
+  réactivation synthétique, cas de rejeu désordonné).
+
+### Non couvert à ce stade
+
+- Intégrité référentielle des réservations vers vols/passagers/aéroports : nécessite `bookings`,
+  traitée à l'étape silver correspondante.
 - Un échec **au milieu** de la transaction (après son ouverture) n'a pas été provoqué
-  artificiellement dans les tests : la validation de schéma, qui est la principale cause d'échec
-  attendue, se produit avant toute écriture. L'atomicité de la transaction elle-même repose sur les
-  garanties ACID standard de DuckDB plutôt que sur un test dédié.
+  artificiellement dans les tests : la validation de schéma et le garde-fou de volume, les
+  principales causes d'échec attendues, se produisent avant toute écriture. L'atomicité de la
+  transaction elle-même repose sur les garanties ACID standard de DuckDB plutôt que sur un test
+  dédié.
 
 ## 8. Diagramme du modèle (Mermaid erDiagram)
 
@@ -263,7 +327,18 @@ d'une requête SQL DuckDB — vérifié). `deleted_date` = date logique du snaps
 
 ## 9. Limites connues
 
-À compléter.
+- **Backfill = replay complet, pas de correction incrémentale.** Le watermark empêche toute
+  réécriture d'un jour antérieur au dernier traité (cf. § 6). Corriger un jour ancien exige de
+  supprimer `warehouse.duckdb` et de rejouer tout l'historique depuis `bronze/` : correct mais
+  coûteux en temps de calcul si l'historique grandit beaucoup. Un mécanisme de correction ciblée
+  (ex. SCD2 avec ré-dérivation partielle) n'a pas été implémenté.
+- **Pas de piste d'audit persistée pour les jours ignorés par le watermark.** Un rejeu refusé
+  (jour antérieur) n'est journalisé que sur la sortie standard (`WARNING`), pas dans une table de
+  log dédiée — acceptable pour ce TP, mais à surveiller en production si `run_month.py` tourne de
+  façon non interactive.
+- **Durée de vol sans fuseau horaire** (`flights.departure_time`/`arrival_time`) : limite déjà
+  identifiée, pertinente pour le calcul fait en gold (§ 5, à compléter).
+- `bookings` (silver et gold) et le modèle en étoile (gold) restent à implémenter.
 
 ## 10. Exécution : comment lancer le projet
 

@@ -4,7 +4,17 @@ upsert + désactivation, option (b) pour les timestamps).
 """
 from datetime import date
 
-from common import fetch_csv, get_connection, read_bronze_csv, validate_columns
+from common import (
+    advance_watermark,
+    check_deactivation_ratio,
+    check_watermark,
+    fetch_csv,
+    get_connection,
+    read_bronze_csv,
+    validate_columns,
+)
+
+ENTITY_NAME = "flights"
 
 FLIGHT_COLS = [
     "flight_number",
@@ -69,57 +79,69 @@ def create_silver_table(con):
 
 def ingest_silver(day: date = None, init: bool = False):
     """Relit le snapshot depuis bronze/ (jamais de téléchargement) et l'upsert dans silver_flights."""
-    subdir, filename = _snapshot_file(day, init)
-    df = read_bronze_csv(subdir, filename)
-    validate_columns(df, FLIGHT_SNAPSHOT_COLS, "flights")
     snapshot_date = date(2025, 8, 31) if init else day
+    day_label = "init" if init else day.isoformat()
 
     con = get_connection()
-    create_silver_table(con)
-    con.register("snapshot", df)
-
-    # Même pattern qu'airports (option b) : le DO UPDATE ne se déclenche que si une colonne
-    # métier diffère ou si la ligne était inactive. insert_cols_sql fixe l'ordre des colonnes ;
-    # select_cols_sql applique le CAST DATE/TIME nécessaire sur les mêmes colonnes, dans le même
-    # ordre, pour que l'INSERT reste positionnel et cohérent.
-    insert_cols_sql = ", ".join(FLIGHT_COLS)
-    select_cols_sql = ", ".join(_select_expr(c) for c in FLIGHT_COLS)
-    set_clause = ", ".join(f"{c} = excluded.{c}" for c in FLIGHT_COLS)
-    set_clause += ", is_active = true, deleted_date = NULL, update_timestamp = now()"
-    where_clause = " OR ".join(
-        f"silver_flights.{c} IS DISTINCT FROM excluded.{c}" for c in FLIGHT_COLS
-    )
-    where_clause += " OR silver_flights.is_active = false"
-
     try:
-        con.execute("BEGIN TRANSACTION")
-        con.execute(f"""
-            INSERT INTO silver_flights (
-                flight_id, {insert_cols_sql}, is_active, deleted_date,
-                insert_timestamp, update_timestamp
-            )
-            SELECT flight_id, {select_cols_sql}, true, NULL, now(), now()
-            FROM snapshot
-            ON CONFLICT (flight_id) DO UPDATE SET {set_clause}
-            WHERE {where_clause}
-        """)
+        create_silver_table(con)
 
-        # Même logique de désactivation qu'airports : seules les lignes encore actives et
-        # absentes du snapshot du jour sont désactivées, jamais supprimées physiquement (des
-        # réservations peuvent déjà référencer le vol).
-        con.execute(
-            """
-            UPDATE silver_flights SET is_active = false, deleted_date = ?, update_timestamp = now()
-            WHERE is_active = true AND flight_id NOT IN (SELECT flight_id FROM snapshot)
-            """,
-            [snapshot_date],
-        )
-        con.execute("COMMIT")
-    except Exception:
-        con.execute("ROLLBACK")
-        raise
+        # Watermark : cf. ingest_airports.py pour la justification détaillée.
+        if not check_watermark(con, ENTITY_NAME, snapshot_date, day_label):
+            return
+
+        subdir, filename = _snapshot_file(day, init)
+        df = read_bronze_csv(subdir, filename)
+        validate_columns(df, FLIGHT_SNAPSHOT_COLS, "flights")
+
+        # Garde-fou de volume : un fichier vide/tronqué désactiverait en masse des lignes valides.
+        check_deactivation_ratio(con, "silver_flights", "flight_id", set(df["flight_id"]), ENTITY_NAME)
+
+        con.register("snapshot", df)
+        try:
+            # Même pattern qu'airports (option b) : le DO UPDATE ne se déclenche que si une
+            # colonne métier diffère ou si la ligne était inactive. insert_cols_sql fixe l'ordre
+            # des colonnes ; select_cols_sql applique le CAST DATE/TIME nécessaire sur les mêmes
+            # colonnes, dans le même ordre, pour que l'INSERT reste positionnel et cohérent.
+            insert_cols_sql = ", ".join(FLIGHT_COLS)
+            select_cols_sql = ", ".join(_select_expr(c) for c in FLIGHT_COLS)
+            set_clause = ", ".join(f"{c} = excluded.{c}" for c in FLIGHT_COLS)
+            set_clause += ", is_active = true, deleted_date = NULL, update_timestamp = now()"
+            where_clause = " OR ".join(
+                f"silver_flights.{c} IS DISTINCT FROM excluded.{c}" for c in FLIGHT_COLS
+            )
+            where_clause += " OR silver_flights.is_active = false"
+
+            con.execute("BEGIN TRANSACTION")
+            con.execute(f"""
+                INSERT INTO silver_flights (
+                    flight_id, {insert_cols_sql}, is_active, deleted_date,
+                    insert_timestamp, update_timestamp
+                )
+                SELECT flight_id, {select_cols_sql}, true, NULL, now(), now()
+                FROM snapshot
+                ON CONFLICT (flight_id) DO UPDATE SET {set_clause}
+                WHERE {where_clause}
+            """)
+
+            # Même logique de désactivation qu'airports : seules les lignes encore actives et
+            # absentes du snapshot du jour sont désactivées, jamais supprimées physiquement (des
+            # réservations peuvent déjà référencer le vol).
+            con.execute(
+                """
+                UPDATE silver_flights SET is_active = false, deleted_date = ?, update_timestamp = now()
+                WHERE is_active = true AND flight_id NOT IN (SELECT flight_id FROM snapshot)
+                """,
+                [snapshot_date],
+            )
+            advance_watermark(con, ENTITY_NAME, snapshot_date)
+            con.execute("COMMIT")
+        except Exception:
+            con.execute("ROLLBACK")
+            raise
+        finally:
+            con.unregister("snapshot")
     finally:
-        con.unregister("snapshot")
         con.close()
 
 

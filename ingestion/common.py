@@ -80,3 +80,104 @@ def validate_columns(df: pd.DataFrame, expected_cols: list, entity_name: str) ->
 
 def get_connection() -> duckdb.DuckDBPyConnection:
     return duckdb.connect(DB_PATH)
+
+
+# --- Watermark de traitement -------------------------------------------------------------
+#
+# Les ingest_silver de type "snapshot complet" (airports, flights, passengers) comparent le
+# snapshot du jour à l'état COURANT du silver (cf. Décisions actées) : c'est idempotent pour
+# rejouer le jour déjà traité, mais pas pour rejouer un jour antérieur après des jours plus
+# récents (un snapshot périmé ne contient pas les clés apparues depuis, qui se retrouvent
+# désactivées à tort). Le watermark mémorise, par entité, la date du dernier snapshot
+# effectivement appliqué, pour détecter et refuser ce cas sans jamais lever d'exception
+# (afin que run_month.py puisse continuer sur les jours suivants).
+
+
+def create_watermark_table(con) -> None:
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS pipeline_watermark (
+            entity VARCHAR PRIMARY KEY,
+            last_snapshot_date DATE,
+            insert_timestamp TIMESTAMP,
+            update_timestamp TIMESTAMP
+        )
+    """)
+
+
+def get_watermark(con, entity: str):
+    """Renvoie la date du dernier snapshot appliqué pour `entity`, ou None si jamais traité."""
+    create_watermark_table(con)
+    row = con.execute(
+        "SELECT last_snapshot_date FROM pipeline_watermark WHERE entity = ?", [entity]
+    ).fetchone()
+    return row[0] if row else None
+
+
+def advance_watermark(con, entity: str, snapshot_date) -> None:
+    """Avance le watermark de `entity` à `snapshot_date`.
+
+    À appeler dans la MÊME transaction que le chargement du jour (watermark et données doivent
+    avancer ensemble, ou pas du tout si le chargement échoue). Option (b) comme sur les tables
+    silver : ne touche `update_timestamp` que si la date change réellement, pour rester
+    strictement idempotent sur un rejeu du jour déjà traité.
+    """
+    create_watermark_table(con)
+    con.execute(
+        """
+        INSERT INTO pipeline_watermark (entity, last_snapshot_date, insert_timestamp, update_timestamp)
+        VALUES (?, ?, now(), now())
+        ON CONFLICT (entity) DO UPDATE SET
+            last_snapshot_date = excluded.last_snapshot_date,
+            update_timestamp = now()
+        WHERE pipeline_watermark.last_snapshot_date IS DISTINCT FROM excluded.last_snapshot_date
+        """,
+        [entity, snapshot_date],
+    )
+
+
+def check_watermark(con, entity: str, snapshot_date, day_label: str) -> bool:
+    """Renvoie False (et journalise un avertissement) si `snapshot_date` est antérieure au
+    watermark déjà atteint pour `entity` : ce jour ne doit être ni lu, ni écrit, ni lever
+    d'exception — juste être ignoré pour laisser le pipeline continuer. Renvoie True sinon
+    (jour plus récent que le watermark, ou égal : rejeu normal, idempotent).
+    """
+    watermark = get_watermark(con, entity)
+    if watermark is not None and snapshot_date < watermark:
+        print(
+            f"WARNING [{entity}] snapshot {day_label} ({snapshot_date}) antérieur au watermark "
+            f"{watermark} : ignoré, aucune écriture. Pour corriger ce jour, supprimez "
+            f"warehouse.duckdb et rejouez depuis bronze (bronze/ est la source de vérité)."
+        )
+        return False
+    return True
+
+
+# --- Garde-fou de volume ------------------------------------------------------------------
+#
+# Un fichier source vide ou tronqué ferait désactiver en masse des lignes valides (tout ce qui
+# n'apparaît plus dans un snapshot "cassé" est vu comme disparu). Seuil fixé à 20 % : sur
+# l'exploration, la pire désactivation observée en un seul jour est largement sous ce seuil
+# (18 vols désactivés sur tout le mois de septembre, jamais plus d'une poignée le même jour) ;
+# 20 % laisse une marge confortable tout en bloquant un fichier vide ou quasi vide, qui
+# désactiverait une proportion largement supérieure.
+MAX_DEACTIVATION_RATIO = 0.20
+
+
+def check_deactivation_ratio(con, table: str, id_col: str, snapshot_ids: set, entity_name: str) -> None:
+    """Échoue bruyamment (ValueError) si appliquer le snapshot désactiverait une proportion
+    anormale des lignes actuellement actives de `table`. Lecture seule : à appeler AVANT toute
+    écriture, pour que l'échec ne laisse aucun état partiel.
+    """
+    active_ids = {
+        row[0] for row in con.execute(f"SELECT {id_col} FROM {table} WHERE is_active = true").fetchall()
+    }
+    if not active_ids:
+        return
+    would_deactivate = active_ids - snapshot_ids
+    ratio = len(would_deactivate) / len(active_ids)
+    if ratio > MAX_DEACTIVATION_RATIO:
+        raise ValueError(
+            f"Garde-fou de volume déclenché sur {entity_name} : le snapshot désactiverait "
+            f"{len(would_deactivate)}/{len(active_ids)} lignes actives ({ratio:.1%} > "
+            f"{MAX_DEACTIVATION_RATIO:.0%}). Chargement refusé, rien n'a été écrit."
+        )
