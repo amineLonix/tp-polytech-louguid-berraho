@@ -11,6 +11,7 @@ from common import (
     fetch_csv,
     get_connection,
     read_bronze_csv,
+    sql_cast_expr,
     validate_columns,
 )
 
@@ -37,11 +38,6 @@ SQL_TYPE_OVERRIDES = {
     "departure_time": "TIME",
     "arrival_time": "TIME",
 }
-
-
-def _select_expr(col: str) -> str:
-    sql_type = SQL_TYPE_OVERRIDES.get(col)
-    return f"CAST({col} AS {sql_type})" if sql_type else col
 
 
 def _snapshot_file(day: date = None, init: bool = False):
@@ -104,7 +100,7 @@ def ingest_silver(day: date = None, init: bool = False):
             # des colonnes ; select_cols_sql applique le CAST DATE/TIME nécessaire sur les mêmes
             # colonnes, dans le même ordre, pour que l'INSERT reste positionnel et cohérent.
             insert_cols_sql = ", ".join(FLIGHT_COLS)
-            select_cols_sql = ", ".join(_select_expr(c) for c in FLIGHT_COLS)
+            select_cols_sql = ", ".join(sql_cast_expr(c, SQL_TYPE_OVERRIDES) for c in FLIGHT_COLS)
             set_clause = ", ".join(f"{c} = excluded.{c}" for c in FLIGHT_COLS)
             set_clause += ", is_active = true, deleted_date = NULL, update_timestamp = now()"
             where_clause = " OR ".join(

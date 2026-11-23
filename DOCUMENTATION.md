@@ -168,9 +168,24 @@ habituelles). Chaque source a sa **propre** validation de schéma (`PASSENGER_EN
   algorithme upsert + désactivation (option (b), watermark, garde-fou de volume, transaction) que
   `flights`, sur `passenger_id`.
 
-### `bookings`
+### `bookings` : delta immuable → insert idempotent
 
-À compléter à l'étape suivante.
+Contrairement aux trois autres entités, le fichier du jour de `bookings` n'est pas un snapshot
+complet mais un **delta** : chaque fichier journalier ne contient que les réservations faites ce
+jour-là (vérifié : une seule valeur de `booking_date` par fichier `bookings_<date>.csv`, cf. § 2),
+et les réservations déjà vues ne sont jamais corrigées a posteriori par la source. `silver_bookings`
+(`booking_id` `PRIMARY KEY`, colonnes du CSV + `amount` recasté en `DECIMAL(10,2)` — un montant
+n'est jamais stocké en flottant — + `insert_timestamp`/`update_timestamp`, ce dernier figé à
+l'insertion : un fait immuable n'a pas de notion de mise à jour) se charge donc par un simple
+`INSERT ... ON CONFLICT (booking_id) DO NOTHING`, après une série de contrôles en lecture seule
+(détail au § 7) :
+
+- un `booking_id` déjà présent avec un contenu **identique** est un simple rejeu : l'`INSERT` ne
+  fait rien, aucun timestamp ne bouge ;
+- un `booking_id` déjà présent avec un contenu **différent** viole le contrat d'immuabilité de la
+  source : le job échoue bruyamment (`_check_immutable`), avant toute écriture.
+
+Pas de watermark, pas de désactivation : voir § 6 pour la justification.
 
 ## 5. Gold : modèle en étoile, grain, colonnes calculées, agrégation
 
@@ -254,11 +269,37 @@ n'exige jamais de logique de correction incrémentale — seulement un replay co
 mais toujours correct. Un correctif ciblé (patcher uniquement le jour fautif en place) n'est pas
 supporté par ce modèle et n'a pas été implémenté.
 
+### `bookings` : pourquoi ni watermark ni désactivation
+
+Le watermark et la désactivation (cf. ci-dessus) résolvent tous les deux un problème propre aux
+**snapshots complets** : la comparaison au snapshot du jour vs l'état courant du silver dépend de
+l'ordre dans lequel les jours sont appliqués (un snapshot plus ancien ne contient pas les clés
+apparues depuis, qui se retrouveraient désactivées à tort si rien ne l'empêchait). `bookings` n'a
+ni l'un ni l'autre problème, par construction du dataset (cf. § 2, « Intégrité des `bookings` ») :
+
+- c'est un **delta**, pas un snapshot : chaque jour n'apporte que ses propres clés, jamais une vue
+  d'ensemble à comparer à un état antérieur — il n'y a donc rien dont l'ordre de rejeu puisse
+  fausser la comparaison ;
+- la source garantit l'**immuabilité** des réservations déjà émises (jamais corrigées a
+  posteriori) : une clé absente d'un snapshot donné n'est jamais synonyme de suppression, donc
+  aucune notion de désactivation ne s'applique à `bookings`.
+
+Un `INSERT ... ON CONFLICT DO NOTHING` sur `booking_id` est donc, par construction, **insensible à
+l'ordre de rejeu** : traiter le 5 septembre après le 30 septembre (ou l'inverse) produit le même
+état final, contrairement à `airports`/`flights`/`passengers` où l'ordre doit être protégé par le
+watermark. Vérifié par exécution (cf. § 7, recette silver) : rejouer le 05/09 après avoir déjà
+traité l'ensemble du mois jusqu'au 30/09 est un no-op strict sur les données (empreinte SHA-256
+identique), au prix éventuel d'un avertissement « rejeu tardif » sur les contrôles qui dépendent
+d'autres dimensions (cf. § 7) — jamais d'une écriture.
+
 ### Horodatage
 
 `insert_timestamp`/`update_timestamp` = heure réelle d'exécution (`now()`, stable pour l'ensemble
 d'une requête SQL DuckDB — vérifié). `deleted_date` = date logique du snapshot traité, jamais
-`now()`/`today()` : condition de l'idempotence et du backfill.
+`now()`/`today()` : condition de l'idempotence et du backfill. Sur `silver_bookings`,
+`update_timestamp` est fixé à `insert_timestamp` dès l'insertion et ne bouge plus jamais : un fait
+immuable n'a pas de notion de mise à jour (`deleted_date` n'existe d'ailleurs pas sur cette table,
+cf. § 4).
 
 ## 7. Qualité des données et contrôles
 
@@ -311,10 +352,69 @@ d'une requête SQL DuckDB — vérifié). `deleted_date` = date logique du snaps
 - **Idempotence et ordre de rejeu** : voir § 6 (empreinte avant/après replay, watermark, cas de
   réactivation synthétique, cas de rejeu désordonné).
 
+### Contrôles en place (bookings) : bloquants vs avertissements
+
+Les contrôles sur `bookings` se répartissent en deux familles, pour une raison précise : certains
+portent sur le fichier lui-même (toujours vérifiables sans ambiguïté), d'autres sur sa cohérence
+avec l'état **courant** d'autres dimensions (`silver_flights`, `silver_passengers`,
+`silver_airports`) — un état qui peut légitimement avoir changé depuis la réservation (vol modifié
+ou désactivé après coup). Faire échouer le job sur cette deuxième famille rendrait un rejeu tardif
+(ou un simple rejeu hors ordre, cf. § 6) faussement bloquant pour des données parfaitement valides
+au moment de la réservation.
+
+**Bloquants** (lecture seule, exécutés avant toute écriture — rien n'est chargé si l'un échoue) :
+
+- fichier vide (`_check_not_empty`) ;
+- `booking_date` incohérente avec le fichier : hors du jour traité pour un fichier journalier,
+  hors août 2025 pour `init` (`_check_booking_dates`) ;
+- `amount <= 0` (`_check_amount_positive`) ;
+- devise absente de `dim_currency` (`_check_currency_known`) — `amount_eur` serait incalculable en
+  gold ;
+- `passenger_id`/`flight_id`/`airport_id` absent du silver correspondant, actif ou non
+  (`_check_foreign_keys`, via `common.fetch_id_status`) — une réservation peut légitimement
+  pointer vers un vol désactivé depuis, mais pas vers un id qui n'a jamais existé ;
+- `booking_id` déjà connu avec un contenu différent (`_check_immutable`) — violation du contrat
+  d'immuabilité de la source.
+
+**Avertissements** (comptés et affichés via `common.warn`, jamais bloquants —
+`_warn_soft_checks`) :
+
+- `airport_id` différent de l'`origin_airport_id` du vol réservé ;
+- `booking_date` postérieure au `flight_date` du vol réservé ;
+- référence à une dimension (passager, vol ou aéroport) désactivée ;
+- `seat_class`/`booking_channel` hors des valeurs observées en exploration — des catégories
+  constatées empiriquement, pas un dictionnaire fermé documenté par le dataset (à la différence du
+  genre des passagers, qui reste un contrôle bloquant).
+
+**Recette silver complète, vérifiée par exécution** (script temporaire hors repo, entrepôt vide,
+`init` + 30 jours, 4 entités, dans l'ordre bronze puis silver de `run_month.py`) :
+
+- **Comptages au 30/09**, identiques aux chiffres de référence (§ Décisions actées de
+  `CLAUDE.md`) : `airports` 81/0 inactive ; `flights` 714/18 inactives ; `passengers_en` 1 124/5
+  inactives ; `passengers_fr` 1 097/2 inactives ; `bookings` 38 930 lignes (480 pour `init`, puis
+  exactement le nombre de lignes du fichier bronze de chaque jour, 0 doublon).
+- **0 avertissement** `bookings` pendant tout le rejeu chronologique normal (`init` + 30 jours) :
+  conforme aux invariants du dataset (§ 2).
+- **Idempotence stricte, empreinte SHA-256** sur les 5 tables (4 silver + `pipeline_watermark`,
+  colonnes techniques comprises) :
+  - rejeu du seul dernier jour (30/09) : empreinte identique, 0 avertissement ;
+  - rejeu complet `init` + 30 jours une seconde fois sur l'entrepôt déjà à l'état final : empreinte
+    finale identique à l'empreinte de référence (idempotence de bout en bout vérifiée) — 119
+    avertissements apparaissent pendant ce second passage (90 avertissements watermark attendus
+    pour `airports`/`flights`/`passengers`, cf. § 6, + 29 avertissements `bookings` de type « rejeu
+    tardif » : les tables de dimension sont déjà à leur état du 30/09 quand on revérifie les
+    réservations d'un jour antérieur, ce qui est exactement le scénario que les avertissements
+    (plutôt que des erreurs bloquantes) sont censés absorber sans jamais rien modifier) ;
+  - rejeu désordonné de `bookings` seul (05/09 après le 30/09, cf. § 6) : empreinte identique
+    (aucune écriture), 1 avertissement « rejeu tardif » du même type.
+- **Tests synthétiques** (entrepôt et bronze temporaires, dimensions minimales) : `booking_id`
+  identique avec un montant différent, devise `JPY`, `flight_id` inexistant, fichier vide,
+  `booking_date` d'un autre jour que le fichier — les 6 cas (y compris la réservation de référence
+  valide) se comportent comme attendu : `ValueError` explicite et `count(*)` inchangé sur
+  `silver_bookings` pour les 5 cas invalides, écriture réussie pour le seul cas valide.
+
 ### Non couvert à ce stade
 
-- Intégrité référentielle des réservations vers vols/passagers/aéroports : nécessite `bookings`,
-  traitée à l'étape silver correspondante.
 - Un échec **au milieu** de la transaction (après son ouverture) n'a pas été provoqué
   artificiellement dans les tests : la validation de schéma et le garde-fou de volume, les
   principales causes d'échec attendues, se produisent avant toute écriture. L'atomicité de la
@@ -338,7 +438,16 @@ d'une requête SQL DuckDB — vérifié). `deleted_date` = date logique du snaps
   façon non interactive.
 - **Durée de vol sans fuseau horaire** (`flights.departure_time`/`arrival_time`) : limite déjà
   identifiée, pertinente pour le calcul fait en gold (§ 5, à compléter).
-- `bookings` (silver et gold) et le modèle en étoile (gold) restent à implémenter.
+- **Avertissements `bookings` non persistés.** Comme pour le watermark, les avertissements
+  (`airport_id` incohérent, référence à une dimension désactivée, etc.) ne sont journalisés que
+  sur la sortie standard, pas dans une table dédiée — un rejeu tardif qui en produit (cf. § 7)
+  n'en garde aucune trace consultable après coup.
+- **Contrôle de devise dépendant de l'ordre d'initialisation.** `_check_currency_known` suppose
+  `dim_currency` déjà créée (par `sql/init/dim_currency.sql`, exécuté par `run_month.py` avant
+  toute ingestion) : appeler `ingest_bookings.ingest_silver` de façon isolée, avant cette
+  initialisation, échoue avec une erreur DuckDB (table absente) plutôt qu'un message applicatif
+  dédié — acceptable puisque `run_month.py` garantit toujours cet ordre.
+- Le modèle en étoile (gold, pour les 4 entités) reste à implémenter.
 
 ## 10. Exécution : comment lancer le projet
 

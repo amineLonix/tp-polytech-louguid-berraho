@@ -14,6 +14,8 @@ from common import (
     fetch_csv,
     get_connection,
     read_bronze_csv,
+    sql_cast_expr,
+    unexpected_values,
     validate_columns,
 )
 
@@ -40,13 +42,8 @@ GENDER_MAP = {"Male": "Male", "Female": "Female", "Homme": "Male", "Femme": "Fem
 SQL_TYPE_OVERRIDES = {"birth_date": "DATE", "signup_date": "DATE"}
 
 
-def _select_expr(col: str) -> str:
-    sql_type = SQL_TYPE_OVERRIDES.get(col)
-    return f"CAST({col} AS {sql_type})" if sql_type else col
-
-
 def _normalize_gender(series: pd.Series, source_name: str) -> pd.Series:
-    unknown = sorted(set(series.unique()) - set(GENDER_MAP))
+    unknown = unexpected_values(series, GENDER_MAP)
     if unknown:
         raise ValueError(
             f"Valeur(s) de genre inattendue(s) dans {source_name} : {unknown}. "
@@ -172,7 +169,9 @@ def ingest_silver(day: date = None, init: bool = False):
             # Même pattern que flights (option b) : le DO UPDATE ne se déclenche que si une
             # colonne métier diffère ou si la ligne était inactive.
             insert_cols_sql = ", ".join(PASSENGER_BUSINESS_COLS)
-            select_cols_sql = ", ".join(_select_expr(c) for c in PASSENGER_BUSINESS_COLS)
+            select_cols_sql = ", ".join(
+                sql_cast_expr(c, SQL_TYPE_OVERRIDES) for c in PASSENGER_BUSINESS_COLS
+            )
             set_clause = ", ".join(f"{c} = excluded.{c}" for c in PASSENGER_BUSINESS_COLS)
             set_clause += ", is_active = true, deleted_date = NULL, update_timestamp = now()"
             where_clause = " OR ".join(

@@ -82,6 +82,47 @@ def get_connection() -> duckdb.DuckDBPyConnection:
     return duckdb.connect(DB_PATH)
 
 
+def sql_cast_expr(col: str, type_overrides: dict, prefix: str = "") -> str:
+    """Expression SQL pour sélectionner `col` (éventuellement préfixée, ex. "s." pour un alias de
+    jointure), avec un `CAST` explicite si `col` a un type cible dans `type_overrides`.
+
+    Mutualisé entre `flights` (`flight_date`/`departure_time`/`arrival_time`), `passengers`
+    (`birth_date`/`signup_date`) et `bookings` (`amount`/`booking_date`) : ces colonnes arrivent en
+    VARCHAR depuis le CSV. `CAST` est volontaire plutôt que `TRY_CAST` : il échoue sur une valeur
+    non convertible au lieu de renvoyer `NULL` en silence — on veut détecter une dérive de format,
+    pas la masquer.
+    """
+    sql_type = type_overrides.get(col)
+    expr = f"{prefix}{col}"
+    return f"CAST({expr} AS {sql_type})" if sql_type else expr
+
+
+def unexpected_values(series: pd.Series, allowed) -> list:
+    """Renvoie, triées, les valeurs de `series` absentes de `allowed`. Liste vide si tout est
+    conforme. Laisse l'appelant décider s'il s'agit d'un contrôle bloquant (ex. le genre des
+    passagers, dictionnaire fermé) ou d'un simple avertissement (ex. `seat_class`/`booking_channel`
+    des bookings)."""
+    return sorted(set(series.unique()) - set(allowed))
+
+
+def fetch_id_status(con, table: str, id_col: str) -> dict:
+    """Renvoie `{id: is_active}` pour toutes les lignes de `table`, actives et inactives.
+
+    Base commune à deux contrôles sur les bookings : existence d'une clé (bloquant, qu'elle soit
+    active ou non) et référence à une ligne désactivée (avertissement) — une seule lecture répond
+    aux deux questions.
+    """
+    rows = con.execute(f"SELECT {id_col}, is_active FROM {table}").fetchall()
+    return {row[0]: row[1] for row in rows}
+
+
+def warn(entity_name: str, day_label: str, message: str) -> None:
+    """Émet un avertissement non bloquant sur la sortie standard, dans un format uniforme
+    (`WARNING [entité] jour : message`) partagé par tous les contrôles non bloquants du pipeline
+    (watermark compris, cf. `check_watermark` ci-dessous)."""
+    print(f"WARNING [{entity_name}] {day_label} : {message}")
+
+
 # --- Watermark de traitement -------------------------------------------------------------
 #
 # Les ingest_silver de type "snapshot complet" (airports, flights, passengers) comparent le
@@ -143,10 +184,12 @@ def check_watermark(con, entity: str, snapshot_date, day_label: str) -> bool:
     """
     watermark = get_watermark(con, entity)
     if watermark is not None and snapshot_date < watermark:
-        print(
-            f"WARNING [{entity}] snapshot {day_label} ({snapshot_date}) antérieur au watermark "
-            f"{watermark} : ignoré, aucune écriture. Pour corriger ce jour, supprimez "
-            f"warehouse.duckdb et rejouez depuis bronze (bronze/ est la source de vérité)."
+        warn(
+            entity,
+            day_label,
+            f"snapshot ({snapshot_date}) antérieur au watermark {watermark} : ignoré, aucune "
+            f"écriture. Pour corriger ce jour, supprimez warehouse.duckdb et rejouez depuis "
+            f"bronze (bronze/ est la source de vérité).",
         )
         return False
     return True
