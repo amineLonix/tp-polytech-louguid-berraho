@@ -12,7 +12,7 @@ directement d'un objet Python de l'étape d'avant.
 """
 from datetime import date
 
-from common import fetch_csv, get_connection
+from common import fetch_csv, get_connection, read_bronze_csv, validate_columns
 
 AIRPORT_COLS = ["iata_code", "airport_name", "city", "country"]
 
@@ -53,9 +53,10 @@ def create_silver_table(con):
 
 
 def ingest_silver(day: date = None, init: bool = False):
-    """Relit le snapshot depuis bronze/ et l'upsert dans silver_airports."""
+    """Relit le snapshot depuis bronze/ (jamais de téléchargement) et l'upsert dans silver_airports."""
     subdir, filename = _snapshot_file(day, init)
-    df = fetch_csv(subdir, filename)  # déjà en cache local : pas de nouveau téléchargement
+    df = read_bronze_csv(subdir, filename)
+    validate_columns(df, ["airport_id"] + AIRPORT_COLS, "airports")
     snapshot_date = date(2025, 8, 31) if init else day
 
     df = df.copy()
@@ -67,39 +68,52 @@ def ingest_silver(day: date = None, init: bool = False):
 
     # Upsert : on insère les nouvelles lignes, on met à jour celles dont la clé existe déjà.
     # insert_timestamp n'apparaît PAS dans le SET du conflit : sur un conflit (ligne déjà
-    # connue), on veut garder sa valeur d'origine, pas l'écraser. update_timestamp, lui, est
-    # rafraîchi à chaque passage, qu'il y ait eu un vrai changement de valeur ou non.
-    # deleted_date est remis à NULL sur un conflit : la ligne est présente dans le snapshot du
-    # jour, donc active — si elle avait été désactivée puis réapparaissait (pas le cas dans ce
-    # jeu de données, mais une vraie source pourrait le faire), elle redevient active proprement.
-    update_cols = AIRPORT_COLS + ["is_active"]
+    # connue), on veut garder sa valeur d'origine, pas l'écraser.
+    # Option (b) : le DO UPDATE ne se déclenche que si au moins une colonne métier diffère
+    # (IS DISTINCT FROM face aux NULL) ou si la ligne était inactive (réactivation). Rejouer un
+    # jour sans changement réel laisse donc la ligne strictement identique, update_timestamp
+    # compris — contrairement à un DO UPDATE sans WHERE, qui le rafraîchirait à chaque passage.
+    update_cols = AIRPORT_COLS
     set_clause = ", ".join(f"{c} = excluded.{c}" for c in update_cols)
-    set_clause += ", deleted_date = NULL, update_timestamp = now()"
-
-    con.execute(f"""
-        INSERT INTO silver_airports (
-            airport_id, {", ".join(update_cols)}, deleted_date, insert_timestamp, update_timestamp
-        )
-        SELECT airport_id, {", ".join(update_cols)}, NULL, now(), now()
-        FROM snapshot
-        ON CONFLICT (airport_id) DO UPDATE SET {set_clause}
-    """)
-
-    # Les aéroports absents du snapshot du jour ont disparu de la source : on les désactive,
-    # sans jamais les supprimer physiquement (des réservations passées peuvent déjà les référencer).
-    # deleted_date prend la date du jour où la disparition est constatée, et ne bougera plus
-    # ensuite (contrairement à update_timestamp, rafraîchi lui aussi ici, qui continuerait de
-    # bouger si un jour ultérieur retouchait la ligne pour une autre raison).
-    con.execute(
-        """
-        UPDATE silver_airports SET is_active = false, deleted_date = ?, update_timestamp = now()
-        WHERE is_active = true AND airport_id NOT IN (SELECT airport_id FROM snapshot)
-        """,
-        [snapshot_date],
+    set_clause += ", is_active = true, deleted_date = NULL, update_timestamp = now()"
+    where_clause = " OR ".join(
+        f"silver_airports.{c} IS DISTINCT FROM excluded.{c}" for c in update_cols
     )
+    where_clause += " OR silver_airports.is_active = false"
 
-    con.unregister("snapshot")
-    con.close()
+    try:
+        con.execute("BEGIN TRANSACTION")
+        con.execute(f"""
+            INSERT INTO silver_airports (
+                airport_id, {", ".join(update_cols)}, is_active, deleted_date,
+                insert_timestamp, update_timestamp
+            )
+            SELECT airport_id, {", ".join(update_cols)}, is_active, NULL, now(), now()
+            FROM snapshot
+            ON CONFLICT (airport_id) DO UPDATE SET {set_clause}
+            WHERE {where_clause}
+        """)
+
+        # Les aéroports absents du snapshot du jour ont disparu de la source : on les désactive,
+        # sans jamais les supprimer physiquement (des réservations passées peuvent déjà les
+        # référencer). deleted_date prend la date du jour où la disparition est constatée, et ne
+        # bougera plus ensuite. Ne cible que les lignes encore actives : une ligne déjà inactive
+        # ne doit pas voir son update_timestamp bouger pour rien (même logique que l'option (b)
+        # ci-dessus, côté désactivation).
+        con.execute(
+            """
+            UPDATE silver_airports SET is_active = false, deleted_date = ?, update_timestamp = now()
+            WHERE is_active = true AND airport_id NOT IN (SELECT airport_id FROM snapshot)
+            """,
+            [snapshot_date],
+        )
+        con.execute("COMMIT")
+    except Exception:
+        con.execute("ROLLBACK")
+        raise
+    finally:
+        con.unregister("snapshot")
+        con.close()
 
 
 def ingest_gold():

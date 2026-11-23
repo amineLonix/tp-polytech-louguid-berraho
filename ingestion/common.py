@@ -45,5 +45,38 @@ def fetch_csv(subdir: str, filename: str) -> pd.DataFrame:
     return pd.read_csv(target_path)
 
 
+def read_bronze_csv(subdir: str, filename: str) -> pd.DataFrame:
+    """Relit un CSV déjà présent dans `bronze/`, sans jamais télécharger.
+
+    Réservée aux `ingest_silver` : la couche silver ne doit dépendre que de ce que `ingest_bronze`
+    a déjà persisté sur disque, jamais du réseau. Échoue explicitement si le fichier est absent
+    (au lieu de retomber sur `fetch_csv` et de télécharger silencieusement depuis silver).
+    """
+    target_path = os.path.join(BRONZE_DIR, subdir, filename)
+    if not os.path.exists(target_path):
+        raise FileNotFoundError(
+            f"Fichier bronze absent : {target_path}. "
+            f"Lancez ingest_bronze pour ce jour avant ingest_silver."
+        )
+    return pd.read_csv(target_path)
+
+
+def validate_columns(df: pd.DataFrame, expected_cols: list, entity_name: str) -> None:
+    """Échoue bruyamment si les colonnes du snapshot ne correspondent pas exactement à l'attendu.
+
+    Évite tout `SELECT *` implicite sur la source : une colonne manquante ou en trop (dérive de
+    schéma côté source) doit stopper l'ingestion plutôt que charger un schéma partiel en silence.
+    """
+    actual_cols = list(df.columns)
+    missing = [c for c in expected_cols if c not in actual_cols]
+    extra = [c for c in actual_cols if c not in expected_cols]
+    if missing or extra:
+        raise ValueError(
+            f"Dérive de schéma détectée sur {entity_name} : "
+            f"colonnes manquantes {missing}, colonnes inattendues {extra}. "
+            f"Colonnes attendues : {expected_cols}."
+        )
+
+
 def get_connection() -> duckdb.DuckDBPyConnection:
     return duckdb.connect(DB_PATH)

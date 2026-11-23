@@ -103,7 +103,49 @@ qui reflètent l'arborescence du dataset source).
 
 ## 4. Silver, avec la stratégie de chargement par entité
 
-À compléter.
+### Lecture du bronze : jamais de téléchargement en silver
+
+`common.py` expose deux fonctions de lecture distinctes :
+- `fetch_csv(subdir, filename)` : télécharge si absent, puis relit — réservée aux `ingest_bronze`.
+- `read_bronze_csv(subdir, filename)` : relit un fichier **déjà présent**, lève `FileNotFoundError`
+  sinon — utilisée par tous les `ingest_silver`. Cette séparation évite qu'un `ingest_silver` lancé
+  seul (sans `ingest_bronze` préalable) ne déclenche un téléchargement silencieux : la couche
+  silver ne doit dépendre que de ce que bronze a déjà persisté sur disque.
+
+### Validation de schéma
+
+`common.validate_columns(df, expected_cols, entity_name)` compare les colonnes du snapshot à une
+liste explicite (`AIRPORT_SNAPSHOT_COLS`, `FLIGHT_SNAPSHOT_COLS`, ...) et lève `ValueError` au
+moindre écart (colonne manquante ou en trop) — appelée en tout premier dans chaque `ingest_silver`,
+avant toute connexion à l'entrepôt : un échec de schéma ne crée ni ne modifie rien.
+
+### `airports` et `flights` : snapshots complets → upsert + désactivation
+
+Les deux tables suivent le même schéma de colonnes techniques (`is_active`, `deleted_date`,
+`insert_timestamp`, `update_timestamp`) et le même algorithme, appliqué à l'état **courant** du
+silver (pas au fichier de la veille, cf. § 6) :
+- clé absente de la table → `INSERT` (`insert_timestamp = update_timestamp = now()`) ;
+- clé déjà connue → `INSERT ... ON CONFLICT DO UPDATE`, qui ne retouche la ligne que si une
+  colonne métier diffère (`IS DISTINCT FROM`) ou si la ligne était inactive (réactivation) — voir
+  détail de cette clause au § 6 ;
+- clé active non présente dans le snapshot du jour → désactivée (`is_active = false`,
+  `deleted_date = <date du snapshot>`), jamais supprimée physiquement.
+
+`silver_flights` ajoute une étape propre aux `flights` : `flight_date`, `departure_time` et
+`arrival_time` arrivent en texte depuis le CSV (`VARCHAR`) et sont convertis avec
+`CAST(... AS DATE)` / `CAST(... AS TIME)` au moment de l'`INSERT`. Le choix de `CAST` plutôt que
+`TRY_CAST` est délibéré : `CAST` **échoue** sur une valeur non convertible, `TRY_CAST` renverrait
+`NULL` en silence — on veut détecter une dérive de format, pas la masquer (cf. § 7).
+
+### Transaction
+
+Chaque `ingest_silver` (upsert + désactivation) s'exécute dans une transaction explicite
+(`BEGIN TRANSACTION` / `COMMIT`, `ROLLBACK` sur toute exception) : un jour se charge entièrement ou
+pas du tout, jamais d'état à moitié chargé si une étape échoue en cours de route.
+
+### `passengers` et `bookings`
+
+À compléter à l'étape suivante (silver passengers puis bookings).
 
 ## 5. Gold : modèle en étoile, grain, colonnes calculées, agrégation
 
@@ -111,11 +153,109 @@ qui reflètent l'arborescence du dataset source).
 
 ## 6. Gestion des mises à jour, des suppressions et de l'idempotence
 
-À compléter.
+### Option (b) : `update_timestamp` ne bouge que si quelque chose a réellement changé
+
+Le `DO UPDATE` de l'upsert est gardé par une clause `WHERE` :
+
+```sql
+ON CONFLICT (id) DO UPDATE SET <colonnes métier> = excluded.<colonnes métier>,
+    is_active = true, deleted_date = NULL, update_timestamp = now()
+WHERE table.col_1 IS DISTINCT FROM excluded.col_1 OR ... OR table.is_active = false
+```
+
+`IS DISTINCT FROM` (plutôt que `<>`) gère correctement les `NULL` des deux côtés. Le `OR
+table.is_active = false` couvre la réactivation : une ligne qui réapparaît doit être retouchée même
+si tous ses champs sont identiques à avant sa désactivation. Conséquence : **rejouer un jour sans
+aucun changement réel laisse la ligne strictement identique, `update_timestamp` compris** — à la
+différence du pattern initialement fourni dans `ingest_airports.py`, qui rafraîchissait
+`update_timestamp` à chaque passage. DuckDB 2.0.1 accepte nativement un `WHERE` sur `DO UPDATE`
+(vérifié par test direct), donc aucune réécriture alternative n'a été nécessaire.
+
+Symétriquement, la désactivation ne cible que les lignes **encore actives**
+(`WHERE is_active = true AND ... NOT IN snapshot`) : une ligne déjà inactive n'est jamais retouchée
+par un second jour qui ne la contient toujours pas.
+
+### Suppression = désactivation, jamais de `DELETE`
+
+Une clé absente du snapshot du jour passe `is_active` à `false` et fige `deleted_date` à la date
+**logique** du snapshot traité (le `day` reçu en paramètre, ou `2025-08-31` pour `init` — jamais
+`today()`). La ligne reste en base pour préserver l'intégrité référentielle avec les réservations
+qui la référencent déjà. Une clé qui réapparaît plus tard repasse `is_active = true` et
+`deleted_date = NULL` via le chemin de réactivation ci-dessus.
+
+### Idempotence : ce qui est garanti, et la limite du modèle « snapshot vs état courant »
+
+La stratégie compare le snapshot du jour à l'état **courant** du silver plutôt qu'au fichier de la
+veille — plus robuste à un replay isolé, mais avec une conséquence testée explicitement :
+
+- **Rejouer le dernier jour traité, seul** : état strictement identique (empreinte complète,
+  `update_timestamp` compris) — vérifié par hachage de l'intégralité des deux tables avant/après.
+- **Rejouer toute la séquence (`init` + 30 jours) dans l'ordre, sur un entrepôt déjà au 30/09** :
+  l'état **métier** final est identique (mêmes lignes actives/inactives, mêmes `deleted_date`,
+  mêmes colonnes métier, `insert_timestamp` préservé — vérifié par hachage en excluant
+  `update_timestamp`) et les comptages finaux restent corrects (81/0 aéroports, 714/18 vols).
+  En revanche, `update_timestamp` n'est **pas** préservé à l'identique pour les clés apparues après
+  `init` (par exemple les vols ajoutés en cours de mois) : rejouer `init` alors que l'entrepôt est
+  déjà au 30/09 désactive transitoirement ces clés (absentes du snapshot `init`), qui sont ensuite
+  réactivées au fil du replay des jours où elles apparaissent réellement — chaque aller-retour
+  désactivation/réactivation touche `update_timestamp`, même si la valeur métier finale est
+  correcte. Ce n'est pas un bug : c'est la conséquence directe de comparer « snapshot du jour » à
+  « état courant » plutôt qu'à « snapshot du jour précédent ». Limite documentée, pas corrigée.
+- **Rejouer un jour ANCIEN après des jours plus récents** (ex. le 05/09 après avoir atteint le
+  30/09) : **corruption réelle et non auto-réparée**. Testé sur une copie du warehouse : rejouer
+  uniquement le 05/09 après le 30/09 fait passer les vols inactifs de 18 à 292, parce que le
+  snapshot du 05/09 ne contient pas les ~274 vols ajoutés entre le 6 et le 30 septembre — ils sont
+  donc vus comme « absents du snapshot » et désactivés à tort, avec `deleted_date = 2025-09-05`.
+  Contrairement au cas précédent, rien ne vient réparer cet état si le replay s'arrête là.
+
+  **Règle de backfill qui en découle** : ne jamais rejouer un jour isolé qui n'est pas le plus
+  récent déjà traité. Pour corriger ou rejouer une date passée, il faut rejouer **ce jour et tous
+  les jours suivants jusqu'au jour le plus récent déjà atteint**, dans l'ordre chronologique —
+  jamais un jour isolé au milieu d'une séquence déjà avancée.
+
+### Horodatage
+
+`insert_timestamp`/`update_timestamp` = heure réelle d'exécution (`now()`, stable pour l'ensemble
+d'une requête SQL DuckDB — vérifié). `deleted_date` = date logique du snapshot traité, jamais
+`now()`/`today()` : condition de l'idempotence et du backfill.
 
 ## 7. Qualité des données et contrôles
 
-À compléter.
+### Contrôles en place (airports, flights)
+
+- **Dérive de schéma** : `validate_columns` compare les colonnes du snapshot à une liste explicite
+  avant toute écriture — colonne manquante ou en trop ⇒ `ValueError`, rien n'est chargé (vérifié :
+  un CSV `airports` auquel il manque `country` lève l'exception et ne crée même pas le fichier
+  `warehouse.duckdb` s'il n'existait pas encore).
+- **Conversions de type qui échouent bruyamment** : `flight_date`/`departure_time`/`arrival_time`
+  sont converties avec `CAST` (pas `TRY_CAST`) — une valeur non convertible fait échouer tout le
+  chargement du jour plutôt que de produire un `NULL` silencieux.
+- **Unicité des clés** : `airport_id`/`flight_id` sont `PRIMARY KEY` sur les tables silver — un
+  doublon dans un même snapshot (jamais rencontré sur ce jeu de données) ferait échouer l'`INSERT`.
+- **Atomicité** : upsert + désactivation d'un jour dans une transaction explicite
+  (`BEGIN`/`COMMIT`/`ROLLBACK`) — pas d'état partiel si une étape échoue.
+- **Recette chiffrée au 30/09**, vérifiée par exécution complète (`init` + 30 jours) :
+  `airports` 81 lignes, 0 inactive, 1 modification ; `flights` 714 lignes, 18 inactives (696
+  actives). Les `deleted_date` des vols inactifs ont été recalculés indépendamment par diff
+  jour-à-jour des CSV bronze (sans repasser par le pipeline) : 0 divergence avec les 18 lignes
+  produites par `ingest_silver`. Même recoupement pour les modifications : 21 `flight_id`
+  distincts avec au moins un champ métier modifié sur le mois (diff CSV), contre 39 lignes où
+  `update_timestamp > insert_timestamp` côté pipeline — écart entièrement expliqué par les 18
+  désactivations, qui déclenchent elles aussi une mise à jour de `update_timestamp`
+  (21 modifications métier + 18 désactivations = 39).
+- **Idempotence et ordre de rejeu** : voir § 6 (empreinte avant/après replay, cas de réactivation
+  synthétique, cas de rejeu désordonné).
+
+### Non couvert à ce stade (hors scope de l'étape silver airports/flights)
+
+- Contrôle de volume (fichier vide ou anormalement petit) : pas encore de seuil explicite — à
+  envisager si le pipeline doit un jour détecter un export source tronqué.
+- Intégrité référentielle des réservations vers vols/passagers/aéroports : nécessite `bookings` et
+  `passengers`, traitée à l'étape silver correspondante.
+- Un échec **au milieu** de la transaction (après son ouverture) n'a pas été provoqué
+  artificiellement dans les tests : la validation de schéma, qui est la principale cause d'échec
+  attendue, se produit avant toute écriture. L'atomicité de la transaction elle-même repose sur les
+  garanties ACID standard de DuckDB plutôt que sur un test dédié.
 
 ## 8. Diagramme du modèle (Mermaid erDiagram)
 
