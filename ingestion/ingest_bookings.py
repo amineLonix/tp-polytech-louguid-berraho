@@ -309,10 +309,12 @@ def _build_dim_date(con):
 
     insert_timestamp/update_timestamp : dim_date n'a pas de source événementielle — chaque ligne
     est régénérée identique à chaque reconstruction (CREATE OR REPLACE TABLE), sans notion de
-    "première apparition" ni de "dernière modification" comme pour les autres tables gold.
-    Réutiliser le timestamp d'une autre entité serait trompeur (laisserait croire que dim_date a
-    été "inséré" quand telle réservation a été vue) ; une valeur sentinelle fixe (epoch) reste
-    déterministe (jamais now()) et signale explicitement qu'aucun timestamp réel ne s'applique.
+    "première apparition" ni de "dernière modification" propre à une ligne du calendrier. On
+    retient donc les bornes des deux tables silver qui déterminent l'étendue du calendrier
+    (silver_bookings pour min_d, silver_flights pour max_d) plutôt qu'une valeur arbitraire :
+    insert_timestamp = MIN(insert_timestamp) et update_timestamp = MAX(update_timestamp), sur les
+    deux tables réunies. Déterministe (jamais now()) et rattaché au sens réel des données, plutôt
+    qu'une sentinelle (ex. epoch) qu'un lecteur prendrait pour un oubli.
     """
     con.execute("""
         CREATE OR REPLACE TABLE dim_date AS
@@ -320,6 +322,14 @@ def _build_dim_date(con):
             SELECT
                 (SELECT min(booking_date) FROM silver_bookings) AS min_d,
                 (SELECT max(flight_date) FROM silver_flights) AS max_d
+        ),
+        ts AS (
+            SELECT min(insert_timestamp) AS min_ts, max(update_timestamp) AS max_ts
+            FROM (
+                SELECT insert_timestamp, update_timestamp FROM silver_bookings
+                UNION ALL
+                SELECT insert_timestamp, update_timestamp FROM silver_flights
+            )
         )
         SELECT
             CAST(d AS DATE) AS date_id,
@@ -330,9 +340,9 @@ def _build_dim_date(con):
             dayname(d) AS day_of_week_name,
             date_part('isodow', d) IN (6, 7) AS is_weekend,
             date_part('week', d) AS week_of_year,
-            TIMESTAMP '1970-01-01 00:00:00' AS insert_timestamp,
-            TIMESTAMP '1970-01-01 00:00:00' AS update_timestamp
-        FROM bounds, generate_series(min_d, max_d, INTERVAL 1 DAY) AS t(d)
+            ts.min_ts AS insert_timestamp,
+            ts.max_ts AS update_timestamp
+        FROM bounds, ts, generate_series(min_d, max_d, INTERVAL 1 DAY) AS t(d)
     """)
 
 
