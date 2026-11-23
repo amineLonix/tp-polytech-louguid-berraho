@@ -8,7 +8,6 @@ Stratégie de chargement : insert idempotent par `booking_id`, sans watermark ni
 from datetime import date
 
 import pandas as pd
-
 from common import (
     fetch_csv,
     fetch_id_status,
@@ -46,14 +45,14 @@ KNOWN_SEAT_CLASSES = {"Economy", "Premium Economy", "Business", "First"}
 KNOWN_BOOKING_CHANNELS = {"website", "mobile_app", "call_center", "travel_agency"}
 
 
-def _snapshot_file(day: date = None, init: bool = False):
+def _snapshot_file(day: date | None = None, init: bool = False):
     if init:
         return "init", "bookings.csv"
     assert day is not None
     return "2025-09", f"bookings_{day.isoformat()}.csv"
 
 
-def ingest_bronze(day: date = None, init: bool = False):
+def ingest_bronze(day: date | None = None, init: bool = False):
     """Télécharge le delta bookings du jour (ou de init/) vers bronze/."""
     subdir, filename = _snapshot_file(day, init)
     fetch_csv(subdir, filename)

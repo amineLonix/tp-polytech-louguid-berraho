@@ -6,7 +6,6 @@ option (b), watermark, garde-fou de volume).
 from datetime import date
 
 import pandas as pd
-
 from common import (
     advance_watermark,
     check_deactivation_ratio,
@@ -94,14 +93,14 @@ def _unify_fr(df: pd.DataFrame) -> pd.DataFrame:
     })
 
 
-def _snapshot_files(day: date = None, init: bool = False):
+def _snapshot_files(day: date | None = None, init: bool = False):
     if init:
         return "init", "passengers_en.csv", "passengers_fr.csv"
     assert day is not None
     return "2025-09", f"passengers_en_{day.isoformat()}.csv", f"passengers_fr_{day.isoformat()}.csv"
 
 
-def ingest_bronze(day: date = None, init: bool = False):
+def ingest_bronze(day: date | None = None, init: bool = False):
     """Télécharge les deux snapshots (EN et FR) du jour (ou de init/) vers bronze/."""
     subdir, en_filename, fr_filename = _snapshot_files(day, init)
     fetch_csv(subdir, en_filename)

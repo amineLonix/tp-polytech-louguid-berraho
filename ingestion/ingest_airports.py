@@ -13,9 +13,9 @@ directement d'un objet Python de l'étape d'avant.
 from datetime import date
 
 from common import (
+    advance_watermark,
     check_deactivation_ratio,
     check_watermark,
-    advance_watermark,
     fetch_csv,
     get_connection,
     read_bronze_csv,
@@ -27,14 +27,14 @@ ENTITY_NAME = "airports"
 AIRPORT_COLS = ["iata_code", "airport_name", "city", "country"]
 
 
-def _snapshot_file(day: date = None, init: bool = False):
+def _snapshot_file(day: date | None = None, init: bool = False):
     if init:
         return "init", "airports.csv"
     assert day is not None
     return "2025-09", f"airports_{day.isoformat()}.csv"
 
 
-def ingest_bronze(day: date = None, init: bool = False):
+def ingest_bronze(day: date | None = None, init: bool = False):
     """Télécharge le snapshot du jour (ou de init/) vers bronze/."""
     subdir, filename = _snapshot_file(day, init)
     fetch_csv(subdir, filename)

@@ -41,14 +41,14 @@ SQL_TYPE_OVERRIDES = {
 }
 
 
-def _snapshot_file(day: date = None, init: bool = False):
+def _snapshot_file(day: date | None = None, init: bool = False):
     if init:
         return "init", "flights.csv"
     assert day is not None
     return "2025-09", f"flights_{day.isoformat()}.csv"
 
 
-def ingest_bronze(day: date = None, init: bool = False):
+def ingest_bronze(day: date | None = None, init: bool = False):
     """Télécharge le snapshot flights du jour (ou de init/) vers bronze/."""
     subdir, filename = _snapshot_file(day, init)
     fetch_csv(subdir, filename)

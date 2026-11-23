@@ -1,2 +1,2 @@
 pandas>=2.0
-duckdb>=0.10
+duckdb>=1.4.4
