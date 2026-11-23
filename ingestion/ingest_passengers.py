@@ -13,6 +13,7 @@ from common import (
     check_watermark,
     fetch_csv,
     get_connection,
+    get_watermark,
     read_bronze_csv,
     sql_cast_expr,
     unexpected_values,
@@ -211,9 +212,84 @@ def ingest_silver(day: date = None, init: bool = False):
         con.close()
 
 
+def _age_reference_date(con):
+    """Date de référence pour l'âge : le dernier snapshot passengers effectivement appliqué
+    (`pipeline_watermark`), jamais `today()`/`now()` (déterminisme) et jamais un `MAX(...)` sur
+    toutes les entités (si `passengers` est resté en retard sur `flights` après un échec, un
+    `MAX` global daterait l'âge d'un jour que les données passagers ne reflètent pas encore)."""
+    ref = get_watermark(con, "passengers")
+    if ref is None:
+        raise ValueError(
+            "pipeline_watermark ne contient aucune entrée pour 'passengers' : impossible de "
+            "déterminer la date de référence de l'âge. Lancez ingest_silver au moins une fois "
+            "avant ingest_gold."
+        )
+    return ref
+
+
+def _check_age_bracket_quality(con, ref_date):
+    """Bloquant : aucune ligne de dim_passenger ne doit avoir de age_bracket NULL."""
+    null_count = con.execute(
+        "SELECT count(*) FROM dim_passenger WHERE age_bracket IS NULL"
+    ).fetchone()[0]
+    if null_count:
+        raise ValueError(
+            f"{null_count} ligne(s) dim_passenger avec age_bracket NULL (référence {ref_date})."
+        )
+    distribution = con.execute(
+        "SELECT age_bracket, count(*) FROM dim_passenger GROUP BY 1 ORDER BY 1"
+    ).fetchall()
+    print(f"dim_passenger.age_bracket (référence {ref_date}) : {distribution}")
+
+
 def ingest_gold():
-    # TODO : reconstruire la/les table(s) de gold avec les données passengers à partir de silver_passengers
-    raise NotImplementedError
+    """Reconstruit dim_passenger à partir de l'état courant de silver_passengers, enrichie de
+    age (âge exact en années révolues), age_bracket et age_reference_date. `email` n'est PAS
+    reprise : minimisation des données personnelles, les analystes gold n'en ont pas besoin
+    (elle reste disponible en silver si nécessaire).
+
+    Âge exact : `date_part('year', ref) - date_part('year', birth_date)`, corrigé de 1 an si
+    l'anniversaire (mois-jour) de `birth_date` n'est pas encore passé à la date de référence.
+    Comparaison par chaîne `strftime(..., '%m%d')` plutôt que reconstruction d'une date
+    "anniversaire de l'année de référence" : évite tout problème avec les naissances un 29
+    février (reconstruire une date invalide dans une année non bissextile), vérifié sur des cas
+    limites (anniversaire la veille/le jour même/le lendemain de la référence, naissance un 29
+    février) — cf. DOCUMENTATION.md § 9.
+    """
+    con = get_connection()
+    try:
+        ref_date = _age_reference_date(con)
+        con.execute("BEGIN TRANSACTION")
+        con.execute("""
+            CREATE OR REPLACE TABLE dim_passenger AS
+            WITH enriched AS (
+                SELECT
+                    passenger_id, first_name, last_name, gender, nationality,
+                    birth_date, signup_date, source_system,
+                    CAST(? AS DATE) AS age_reference_date,
+                    date_part('year', CAST(? AS DATE)) - date_part('year', birth_date)
+                        - CASE WHEN strftime(CAST(? AS DATE), '%m%d') < strftime(birth_date, '%m%d')
+                               THEN 1 ELSE 0 END AS age,
+                    is_active, deleted_date, insert_timestamp, update_timestamp
+                FROM silver_passengers
+            )
+            SELECT *,
+                CASE
+                    WHEN age <= 17 THEN '0-17'
+                    WHEN age <= 25 THEN '18-25'
+                    WHEN age <= 40 THEN '26-40'
+                    WHEN age <= 60 THEN '41-60'
+                    ELSE '61+'
+                END AS age_bracket
+            FROM enriched
+        """, [ref_date, ref_date, ref_date])
+        _check_age_bracket_quality(con, ref_date)
+        con.execute("COMMIT")
+    except Exception:
+        con.execute("ROLLBACK")
+        raise
+    finally:
+        con.close()
 
 
 def init():

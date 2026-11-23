@@ -13,6 +13,7 @@ from common import (
     read_bronze_csv,
     sql_cast_expr,
     validate_columns,
+    warn,
 )
 
 ENTITY_NAME = "flights"
@@ -141,9 +142,88 @@ def ingest_silver(day: date = None, init: bool = False):
         con.close()
 
 
+def _check_no_ambiguous_duration(con):
+    """Bloquant, avant toute écriture : si arrival_time == departure_time, la durée serait
+    ambiguë (0 minute ou vol de nuit de 24h, impossible à trancher sans information
+    supplémentaire). Vérifié sur l'exploration : 0 cas sur l'ensemble du jeu de données, mais le
+    contrôle reste nécessaire pour détecter une dérive future."""
+    count = con.execute(
+        "SELECT count(*) FROM silver_flights WHERE arrival_time = departure_time"
+    ).fetchone()[0]
+    if count:
+        raise ValueError(
+            f"{count} vol(s) avec arrival_time = departure_time : durée de vol ambiguë. "
+            f"Chargement de dim_flight refusé, rien n'a été écrit."
+        )
+
+
+def _check_duration_quality(con):
+    """Contrôle bloquant (défensif) : duration_minutes doit être strictement positif — garanti
+    par construction dès que arrival_time != departure_time (cf. _check_no_ambiguous_duration),
+    ce contrôle vérifie que la garantie tient réellement sur les données chargées. Affiche
+    min/max/médiane, et signale en avertissement (non bloquant) les vols hors de
+    [Q1 - 1,5*IQR ; Q3 + 1,5*IQR] (règle du boxplot) : sur l'exploration, aucun vol ne dépasse ce
+    seuil (durées entre 60 et 780 minutes, bornées par construction du jeu de données)."""
+    min_d, max_d, med_d, q1, q3 = con.execute("""
+        SELECT min(duration_minutes), max(duration_minutes), median(duration_minutes),
+               quantile_cont(duration_minutes, 0.25), quantile_cont(duration_minutes, 0.75)
+        FROM dim_flight
+    """).fetchone()
+    if min_d is not None and min_d <= 0:
+        raise ValueError(
+            f"dim_flight.duration_minutes <= 0 détecté (minimum {min_d}) alors que ce cas devrait "
+            f"être exclu par construction : incohérence à investiguer."
+        )
+    print(f"dim_flight.duration_minutes : min={min_d} max={max_d} médiane={med_d}")
+    if q1 is not None and q3 is not None:
+        iqr = q3 - q1
+        lo, hi = q1 - 1.5 * iqr, q3 + 1.5 * iqr
+        outliers = con.execute(
+            "SELECT count(*) FROM dim_flight WHERE duration_minutes < ? OR duration_minutes > ?",
+            [lo, hi],
+        ).fetchone()[0]
+        if outliers:
+            warn(
+                ENTITY_NAME, "gold",
+                f"{outliers} vol(s) avec une durée hors de [{lo:.0f}, {hi:.0f}] minutes "
+                f"(règle du boxplot).",
+            )
+
+
 def ingest_gold():
-    # TODO : reconstruire la/les table(s) de gold avec les données flights à partir de silver_flights
-    raise NotImplementedError
+    """Reconstruit dim_flight à partir de l'état courant de silver_flights, enrichie de
+    duration_minutes (durée de vol en minutes) et is_overnight (vol franchissant minuit).
+
+    Durée de vol : arrival_time - departure_time en minutes ; si arrival_time < departure_time,
+    le vol franchit minuit (is_overnight = true) et on ajoute 24h (1 440 min) avant de calculer
+    la différence — hypothèse nécessaire en l'absence de fuseau horaire dans la source (limite
+    documentée dans DOCUMENTATION.md § 9). 27,2 % des vols actifs ont arrival_time < departure_time
+    (cf. exploration) : un cas trop fréquent pour être une anomalie, c'est un vol de nuit normal.
+    """
+    con = get_connection()
+    try:
+        _check_no_ambiguous_duration(con)
+        con.execute("BEGIN TRANSACTION")
+        con.execute("""
+            CREATE OR REPLACE TABLE dim_flight AS
+            SELECT
+                flight_id, flight_number, airline, origin_airport_id, destination_airport_id,
+                flight_date, departure_time, arrival_time, aircraft_type,
+                (arrival_time < departure_time) AS is_overnight,
+                CASE WHEN arrival_time < departure_time
+                     THEN date_diff('minute', departure_time, arrival_time) + 1440
+                     ELSE date_diff('minute', departure_time, arrival_time)
+                END AS duration_minutes,
+                is_active, deleted_date, insert_timestamp, update_timestamp
+            FROM silver_flights
+        """)
+        _check_duration_quality(con)
+        con.execute("COMMIT")
+    except Exception:
+        con.execute("ROLLBACK")
+        raise
+    finally:
+        con.close()
 
 
 def init():

@@ -299,9 +299,206 @@ def ingest_silver(day: date = None, init: bool = False):
         con.close()
 
 
+def _build_dim_date(con):
+    """(Re)construit dim_date, la dimension calendaire, couvrant toutes les dates utiles au
+    modèle (de la plus petite booking_date à la plus grande flight_date). Construite ici (gold
+    bookings), juste avant fact_booking qui la consomme, plutôt que dans un script dédié : le
+    sujet ne la rattache à aucune entité en particulier, et c'est le seul endroit du pipeline où
+    les deux bornes (booking_date de silver_bookings, flight_date de dim_flight déjà reconstruite
+    cette passe) sont disponibles ensemble sans ajouter de dépendance croisée entre scripts.
+
+    insert_timestamp/update_timestamp : dim_date n'a pas de source événementielle — chaque ligne
+    est régénérée identique à chaque reconstruction (CREATE OR REPLACE TABLE), sans notion de
+    "première apparition" ni de "dernière modification" comme pour les autres tables gold.
+    Réutiliser le timestamp d'une autre entité serait trompeur (laisserait croire que dim_date a
+    été "inséré" quand telle réservation a été vue) ; une valeur sentinelle fixe (epoch) reste
+    déterministe (jamais now()) et signale explicitement qu'aucun timestamp réel ne s'applique.
+    """
+    con.execute("""
+        CREATE OR REPLACE TABLE dim_date AS
+        WITH bounds AS (
+            SELECT
+                (SELECT min(booking_date) FROM silver_bookings) AS min_d,
+                (SELECT max(flight_date) FROM silver_flights) AS max_d
+        )
+        SELECT
+            CAST(d AS DATE) AS date_id,
+            date_part('year', d) AS year,
+            date_part('month', d) AS month,
+            date_part('day', d) AS day,
+            date_part('isodow', d) AS day_of_week,
+            dayname(d) AS day_of_week_name,
+            date_part('isodow', d) IN (6, 7) AS is_weekend,
+            date_part('week', d) AS week_of_year,
+            TIMESTAMP '1970-01-01 00:00:00' AS insert_timestamp,
+            TIMESTAMP '1970-01-01 00:00:00' AS update_timestamp
+        FROM bounds, generate_series(min_d, max_d, INTERVAL 1 DAY) AS t(d)
+    """)
+
+
+def _build_fact_booking(con):
+    """(Re)construit fact_booking, grain = 1 ligne = 1 réservation (le plus fin possible), à
+    partir de l'état courant de silver_bookings, enrichi par jointure avec dim_flight (déjà
+    reconstruite cette passe, cf. ordre ENTITIES de run_month.py) et dim_currency.
+
+    - departure_airport_id reprend airport_id de la source (cf. README : "airport_id sur une
+      réservation = origin_airport_id du vol réservé") ; destination_airport_id est repris de
+      dim_flight, pour que l'aéroport d'arrivée soit accessible directement depuis le fait, sans
+      repasser par flight_id (dimension aéroport à double rôle) ;
+    - amount_eur = ROUND(amount * dim_currency.rate_to_eur, 2), DECIMAL(12,2) (cf. README,
+      section "Architecture attendue") ;
+    - passenger_age_at_flight : âge exact du passager à la date du vol (même formule que
+      dim_passenger.age, cf. ingest_passengers.py, mais avec flight_date comme référence au lieu
+      du watermark passengers — pertinent par réservation, puisque flight_date varie d'une
+      réservation à l'autre).
+    - LEFT JOIN plutôt que JOIN : si une ligne devait perdre sa correspondance (bug de jointure),
+      elle apparaît avec des colonnes NULL plutôt que de disparaître silencieusement, ce que
+      `_check_fact_integrity` détecte explicitement juste après (compte de lignes + clés
+      étrangères), au lieu d'un INNER JOIN qui masquerait la perte en réduisant discrètement le
+      nombre de lignes.
+    """
+    con.execute("""
+        CREATE OR REPLACE TABLE fact_booking AS
+        SELECT
+            b.booking_id,
+            b.passenger_id,
+            b.flight_id,
+            b.airport_id AS departure_airport_id,
+            f.destination_airport_id,
+            b.booking_date,
+            f.flight_date,
+            b.seat_class,
+            b.booking_channel,
+            b.currency,
+            b.amount,
+            CAST(ROUND(b.amount * c.rate_to_eur, 2) AS DECIMAL(12,2)) AS amount_eur,
+            date_part('year', f.flight_date) - date_part('year', p.birth_date)
+                - CASE WHEN strftime(f.flight_date, '%m%d') < strftime(p.birth_date, '%m%d')
+                       THEN 1 ELSE 0 END AS passenger_age_at_flight,
+            b.insert_timestamp,
+            b.update_timestamp
+        FROM silver_bookings b
+        LEFT JOIN dim_flight f ON f.flight_id = b.flight_id
+        LEFT JOIN dim_passenger p ON p.passenger_id = b.passenger_id
+        LEFT JOIN dim_currency c ON c.currency = b.currency
+    """)
+
+
+def _check_fact_integrity(con):
+    """Bloquant : nombre de lignes de fact_booking = nombre de lignes de silver_bookings (aucune
+    ligne perdue ni dupliquée dans les jointures), et chaque clé étrangère du fait trouve bien sa
+    ligne dans la dimension correspondante (passager, vol, aéroport dans ses deux rôles, date)."""
+    booking_count = con.execute("SELECT count(*) FROM silver_bookings").fetchone()[0]
+    fact_count = con.execute("SELECT count(*) FROM fact_booking").fetchone()[0]
+    if fact_count != booking_count:
+        raise ValueError(
+            f"fact_booking a {fact_count} ligne(s), silver_bookings en a {booking_count} : "
+            f"incohérence sur la (re)construction du fait."
+        )
+
+    fk_checks = [
+        ("passenger_id", "dim_passenger", "passenger_id"),
+        ("flight_id", "dim_flight", "flight_id"),
+        ("departure_airport_id", "dim_airport", "airport_id"),
+        ("destination_airport_id", "dim_airport", "airport_id"),
+        ("booking_date", "dim_date", "date_id"),
+        ("flight_date", "dim_date", "date_id"),
+    ]
+    for fact_col, dim_table, dim_col in fk_checks:
+        missing = con.execute(f"""
+            SELECT count(*) FROM fact_booking f
+            LEFT JOIN {dim_table} d ON d.{dim_col} = f.{fact_col}
+            WHERE d.{dim_col} IS NULL
+        """).fetchone()[0]
+        if missing:
+            raise ValueError(
+                f"{missing} ligne(s) de fact_booking dont {fact_col} ne trouve aucune ligne "
+                f"dans {dim_table}.{dim_col}."
+            )
+
+
+def _check_amount_eur(con):
+    """Bloquant : amount_eur ne doit jamais être NULL, nul ou négatif."""
+    bad = con.execute(
+        "SELECT count(*) FROM fact_booking WHERE amount_eur IS NULL OR amount_eur <= 0"
+    ).fetchone()[0]
+    if bad:
+        raise ValueError(f"{bad} ligne(s) fact_booking avec amount_eur NULL, nul ou négatif.")
+
+
+def _build_agg_revenue_daily_airline(con):
+    """(Re)construit agg_revenue_daily_airline, grain = (booking_date, airline) : le chiffre
+    d'affaires par JOUR DE VENTE et par compagnie — pas par flight_date (vision opérationnelle,
+    "combien de passagers volent ce jour-là"). Choix de booking_date : la question posée ("CA par
+    jour et par compagnie", cf. README/CLAUDE.md) relève du pilotage commercial (combien de
+    revenu généré par jour), qui se mesure au moment où la vente est enregistrée (booking_date),
+    pas au moment où le service est rendu (flight_date) — une réservation faite le 5 pour un vol
+    le 20 contribue au CA du 5, pas du 20. L'alternative par flight_date répondrait à une question
+    différente ("quelle charge de revenu opérationnel ce jour de vol représente-t-il") et serait
+    tout aussi légitime, mais n'est pas celle retenue ici.
+
+    insert_timestamp = MIN(insert_timestamp) et update_timestamp = MAX(update_timestamp) des
+    lignes de fact_booking sources du groupe : déterministe, et cohérent avec le sens des deux
+    colonnes (le groupe est "vu" dès sa première réservation, "modifié" jusqu'à la dernière)."""
+    con.execute("""
+        CREATE OR REPLACE TABLE agg_revenue_daily_airline AS
+        SELECT
+            f.booking_date,
+            fl.airline,
+            count(*) AS nb_bookings,
+            CAST(round(sum(f.amount_eur), 2) AS DECIMAL(12,2)) AS revenue_eur,
+            CAST(round(avg(f.amount_eur), 2) AS DECIMAL(12,2)) AS avg_amount_eur,
+            min(f.insert_timestamp) AS insert_timestamp,
+            max(f.update_timestamp) AS update_timestamp
+        FROM fact_booking f
+        JOIN dim_flight fl ON fl.flight_id = f.flight_id
+        GROUP BY f.booking_date, fl.airline
+    """)
+
+
+def _check_agg_matches_fact(con):
+    """Bloquant : la somme de nb_bookings et de revenue_eur de l'agrégat doit égaler
+    respectivement le nombre de lignes et la somme d'amount_eur de fact_booking — l'agrégat ne
+    doit ni perdre ni dupliquer de réservations."""
+    fact_count, agg_count, fact_sum, agg_sum = con.execute("""
+        SELECT
+            (SELECT count(*) FROM fact_booking),
+            (SELECT sum(nb_bookings) FROM agg_revenue_daily_airline),
+            (SELECT sum(amount_eur) FROM fact_booking),
+            (SELECT sum(revenue_eur) FROM agg_revenue_daily_airline)
+    """).fetchone()
+    if agg_count != fact_count:
+        raise ValueError(
+            f"Somme nb_bookings de agg_revenue_daily_airline ({agg_count}) != nombre de lignes "
+            f"de fact_booking ({fact_count})."
+        )
+    if agg_sum != fact_sum:
+        raise ValueError(
+            f"Somme revenue_eur de agg_revenue_daily_airline ({agg_sum}) != somme amount_eur de "
+            f"fact_booking ({fact_sum})."
+        )
+
+
 def ingest_gold():
-    # TODO : reconstruire la/les table(s) de gold avec les données booking à partir de silver_bookings.
-    raise NotImplementedError
+    """Reconstruit, dans l'ordre, dim_date, fact_booking puis agg_revenue_daily_airline, à partir
+    de l'état courant du silver. Appelée en dernier dans run_month.py (après airports, flights,
+    passengers, cf. ENTITIES) : dim_flight, dim_passenger et dim_airport sont donc déjà à jour
+    pour cette passe quand fact_booking les consomme."""
+    con = get_connection()
+    try:
+        con.execute("BEGIN TRANSACTION")
+        _build_dim_date(con)
+        _build_fact_booking(con)
+        _check_fact_integrity(con)
+        _check_amount_eur(con)
+        _build_agg_revenue_daily_airline(con)
+        _check_agg_matches_fact(con)
+        con.execute("COMMIT")
+    except Exception:
+        con.execute("ROLLBACK")
+        raise
+    finally:
+        con.close()
 
 
 def init():

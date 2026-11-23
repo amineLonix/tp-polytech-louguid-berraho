@@ -189,7 +189,160 @@ Pas de watermark, pas de désactivation : voir § 6 pour la justification.
 
 ## 5. Gold : modèle en étoile, grain, colonnes calculées, agrégation
 
-À compléter.
+### Principe de reconstruction
+
+Chaque table gold est **reconstruite en entier** depuis l'état courant du silver
+(`CREATE OR REPLACE TABLE ... AS SELECT ...`), sans date en paramètre — contrairement au silver,
+le gold ne connaît que "l'état actuel", pas une notion de jour traité. `run_month.py` appelle les
+quatre `ingest_gold()` dans l'ordre `airports, flights, passengers, bookings` (`ENTITIES`) à
+chaque passage (`init` et chacun des 30 jours) : `dim_flight`, `dim_passenger` et `dim_airport`
+sont donc toujours à jour quand `ingest_bookings.ingest_gold()` construit `fact_booking`, qui en
+dépend.
+
+Deux garanties transversales :
+- **Timestamps techniques déterministes, jamais `now()` en gold.** Les dimensions et le fait
+  héritent de `insert_timestamp`/`update_timestamp` du silver (première apparition / dernière
+  modification de la ligne **silver** sous-jacente) ; l'agrégat prend `MIN(insert_timestamp)` /
+  `MAX(update_timestamp)` de ses lignes `fact_booking` sources. Conséquence directe : reconstruire
+  le gold à silver constant produit des tables identiques à l'octet (vérifié, cf. § 7).
+- **Transaction par reconstruction.** `dim_flight`, `dim_passenger`, `dim_date` + `fact_booking` +
+  `agg_revenue_daily_airline` se reconstruisent chacune dans un `BEGIN`/`COMMIT`/`ROLLBACK`
+  explicite, contrôles qualité bloquants compris avant le `COMMIT` : un contrôle qui échoue annule
+  toute la reconstruction (DuckDB rollback les `CREATE OR REPLACE TABLE` comme n'importe quelle
+  autre instruction, vérifié par test direct), un analyste ne voit donc jamais un état à moitié
+  reconstruit. `dim_airport` (fourni, non modifié) reste un simple `SELECT *` sans transaction
+  explicite, cohérent avec son statut de modèle de référence.
+
+### Schéma en étoile
+
+```
+                dim_date
+                   |
+dim_airport --+-- fact_booking --+-- dim_passenger
+  (double rôle)    |
+                dim_flight
+                   |
+          agg_revenue_daily_airline (agrégat, dérivé de fact_booking + dim_flight)
+```
+
+`fact_booking` est le fait central, au grain **une ligne = une réservation** (le plus fin possible
+dans ce jeu de données). `dim_airport` y joue un **double rôle** (aéroport de départ et
+d'arrivée) : une seule dimension, référencée deux fois par le fait, plutôt que deux dimensions
+dupliquées.
+
+### `dim_flight` : durée de vol et vol de nuit
+
+Toutes les colonnes de `silver_flights`, plus deux colonnes calculées :
+
+- `is_overnight` (`BOOLEAN`) = `arrival_time < departure_time` — le vol franchit minuit ;
+- `duration_minutes` = `date_diff('minute', departure_time, arrival_time)`, `+ 1 440` (24h) si
+  `is_overnight` : en l'absence de date d'arrivée distincte dans la source (seules des heures
+  `TIME`, sans fuseau), c'est la seule façon de calculer une durée positive pour un vol de nuit.
+  27,2 % des vols actifs ont `arrival_time < departure_time` (cf. exploration) : trop fréquent
+  pour être une anomalie, c'est un vol de nuit normal, pas un cas limite à part.
+
+`arrival_time = departure_time` est **bloquant** avant toute reconstruction
+(`_check_no_ambiguous_duration`) : la durée serait ambiguë (0 minute ou 24h, impossible à
+trancher sans information supplémentaire). Vérifié : 0 cas sur l'ensemble du jeu de données
+(`init` + 30 jours) ; le contrôle reste en place pour détecter une dérive future plutôt que de
+produire silencieusement une durée fausse.
+
+### `dim_passenger` : âge exact et tranche d'âge, minimisation des PII
+
+Toutes les colonnes de `silver_passengers` **sauf `email`** : les analystes gold n'ont besoin
+d'aucune donnée de contact pour les analyses attendues (CA, répartition, durée de vol...) ;
+`email` reste disponible en silver pour qui en aurait un besoin opérationnel légitime. C'est la
+seule différence de colonnes entre silver et gold sur cette entité (minimisation des données
+personnelles).
+
+Trois colonnes ajoutées :
+- `age_reference_date` : le `last_snapshot_date` de l'entité `passengers` dans
+  `pipeline_watermark` — pas `today()`/`now()` (déterminisme du gold), et **pas** un `MAX(...)`
+  toutes entités confondues (si `passengers` était resté en retard sur `flights` après un échec
+  partiel, un `MAX` global daterait l'âge d'un jour que les données passagers ne reflètent pas
+  encore). Échec bruyant si l'entrée `passengers` est absente de `pipeline_watermark` (silver
+  jamais exécuté).
+- `age` : âge exact en années révolues à `age_reference_date`. `date_diff('year', ...)` de DuckDB
+  compte les passages d'année calendaires, pas les années pleines (ex. du 31/12/2000 au
+  01/01/2001, il renvoie 1 alors qu'un seul jour s'est écoulé) — inadapté tel quel. Formule
+  retenue : `date_part('year', ref) - date_part('year', birth_date)`, corrigée de **1 an en
+  moins** si l'anniversaire n'est pas encore passé à la date de référence, détecté en comparant
+  `strftime(ref, '%m%d')` à `strftime(birth_date, '%m%d')` (comparaison de chaînes à 4 chiffres,
+  donc ordonnée comme des entiers `MMDD`). Comparer des chaînes plutôt que de reconstruire une
+  date "anniversaire de l'année de référence" évite l'écueil d'une naissance un 29 février : cette
+  date serait invalide dans une année non bissextile, alors que la comparaison `%m%d` reste
+  toujours bien définie. Vérifié sur les cas limites : anniversaire la veille/le jour même/le
+  lendemain de la référence (résultats 35/35/34 ans pour une naissance le 29/30/01 septembre-
+  octobre face à une référence au 30/09), et naissance un 29 février (3 passagers concernés dans
+  le jeu de données, âge correct dans tous les cas).
+- `age_bracket` : `'0-17'`, `'18-25'`, `'26-40'`, `'41-60'`, `'61+'`, dérivé de `age` par un simple
+  `CASE`. Bornes choisies pour refléter des segments usuels d'analyse voyageur (mineur, jeune
+  adulte, actif, pré-retraite, senior) plutôt qu'un découpage arbitraire à pas constant.
+
+### `dim_date` : dimension calendaire générée
+
+Générée par `generate_series`, de `MIN(booking_date)` (`silver_bookings`) à `MAX(flight_date)`
+(`silver_flights`) — 73 jours sur l'état final (2025-08-01 à 2025-10-12 : les vols programmés
+dépassent le 30/09, les réservations `init` remontent à août). Colonnes : `date_id` (clé),
+`year`, `month`, `day`, `day_of_week` et `day_of_week_name` (`date_part('isodow', ...)` /
+`dayname(...)`, convention ISO 1=lundi…7=dimanche, vérifiée explicitement), `is_weekend`
+(`day_of_week` dans `{6, 7}`), `week_of_year`.
+
+Construite dans `ingest_bookings.ingest_gold`, juste avant `fact_booking` : aucune des quatre
+entités ne possède naturellement une dimension calendaire, et c'est le seul endroit du pipeline
+où les deux bornes (`silver_bookings` et `dim_flight`, déjà reconstruite cette passe) sont
+disponibles ensemble sans introduire de dépendance croisée entre scripts d'entités.
+
+Timestamps techniques : **sentinelle fixe** `TIMESTAMP '1970-01-01 00:00:00'`, pour
+`insert_timestamp` et `update_timestamp` des deux. `dim_date` n'a pas de source événementielle —
+chaque ligne est régénérée à l'identique à chaque reconstruction, sans notion réelle de
+"première apparition" ni de "dernière modification". Réutiliser le timestamp d'une autre entité
+(ex. celui des réservations) laisserait croire à un lien causal inexistant ; une sentinelle fixe
+reste déterministe (jamais `now()`) tout en signalant explicitement qu'aucun timestamp réel ne
+s'applique à cette table.
+
+### `fact_booking` : grain, clés, mesures
+
+Grain : **une ligne = une réservation**. Colonnes :
+- `booking_id` ;
+- clés étrangères : `passenger_id`, `flight_id`, `departure_airport_id` (repris de
+  `silver_bookings.airport_id`), `destination_airport_id` (repris de `dim_flight` : l'aéroport
+  d'arrivée est ainsi accessible directement depuis le fait, sans repasser par `flight_id` —
+  `dim_airport` à double rôle), `booking_date` et `flight_date` (tous deux vers `dim_date`) ;
+- dimensions dégénérées : `seat_class`, `booking_channel` (pas d'attribut propre justifiant une
+  dimension séparée) ;
+- mesures : `currency`, `amount`, `amount_eur` (`DECIMAL(12,2)`) = `ROUND(amount *
+  dim_currency.rate_to_eur, 2)`, `passenger_age_at_flight` (même formule d'âge exact que
+  `dim_passenger.age`, mais référencée à `flight_date` — propre à chaque réservation — plutôt
+  qu'au watermark passengers, pertinent puisque `flight_date` varie d'une réservation à l'autre) ;
+- `insert_timestamp`/`update_timestamp` hérités de `silver_bookings`.
+
+Construit par `LEFT JOIN` (jamais `JOIN`) vers `dim_flight`, `dim_passenger` et `dim_currency` :
+si une jointure perdait une ligne par erreur, un `INNER JOIN` la ferait disparaître
+silencieusement (le `count(*)` baisserait sans message), alors qu'un `LEFT JOIN` la fait
+apparaître avec des colonnes NULL, détectée explicitement par `_check_fact_integrity` juste après
+(cf. § 7) plutôt que découverte au hasard d'une analyse ultérieure.
+
+### `agg_revenue_daily_airline` : agrégat CA par jour et par compagnie
+
+Grain : (`booking_date`, `airline`). Colonnes : `nb_bookings`, `revenue_eur`
+(`ROUND(SUM(amount_eur), 2)`), `avg_amount_eur` (`ROUND(AVG(amount_eur), 2)`), timestamps
+techniques (`MIN(insert_timestamp)`/`MAX(update_timestamp)` des lignes `fact_booking` du groupe).
+
+**Choix de `booking_date` plutôt que `flight_date`** : la question posée (CA par jour et par
+compagnie, cf. README/CLAUDE.md) relève du pilotage commercial — combien de revenu a été généré
+tel jour — qui se mesure au moment où la vente est **enregistrée**, pas où le service est
+**rendu**. Une réservation faite le 5 septembre pour un vol le 20 septembre contribue au CA du 5,
+pas du 20 : c'est la date à laquelle l'entreprise peut effectivement constater la rentrée
+d'argent. L'alternative par `flight_date` répondrait à une question différente, tout aussi
+légitime (quelle charge de revenu opérationnel tel jour de vol représente-t-il, utile par exemple
+pour du *yield management*), mais n'est pas celle retenue ici.
+
+Construite à la fin de `ingest_bookings.ingest_gold`, juste après `fact_booking` : `run_month.py`
+appelle les `ingest_gold` dans l'ordre `airports, flights, passengers, bookings` (jamais modifié,
+cf. § Décisions actées de `CLAUDE.md`), donc le fait et les dimensions dont l'agrégat dépend
+(`dim_flight`, pour l'`airline`) sont déjà à jour à ce moment-là — aucune raison d'en faire une
+étape séparée après la boucle quotidienne.
 
 ## 6. Gestion des mises à jour, des suppressions et de l'idempotence
 
@@ -413,6 +566,54 @@ au moment de la réservation.
   valide) se comportent comme attendu : `ValueError` explicite et `count(*)` inchangé sur
   `silver_bookings` pour les 5 cas invalides, écriture réussie pour le seul cas valide.
 
+### Contrôles en place (gold) : bloquants, à la fin de chaque `ingest_gold` concerné
+
+Chaque contrôle s'exécute **dans la même transaction** que la reconstruction qu'il vérifie,
+avant le `COMMIT` : un échec annule toute la reconstruction (cf. § 5).
+
+**`ingest_flights.ingest_gold` (`dim_flight`)** :
+- avant construction : 0 vol avec `arrival_time = departure_time` (`_check_no_ambiguous_duration`,
+  cf. § 5) ;
+- après construction : `duration_minutes` strictement positif (`_check_duration_quality`,
+  défensif — déjà garanti par construction, vérifie que la garantie tient réellement) ; affiche
+  min/max/médiane (60/780/413 minutes sur l'état `init`, stable ensuite) ; avertissement (non
+  bloquant) si des vols sortent de `[Q1 − 1,5×IQR ; Q3 + 1,5×IQR]` (règle du boxplot) — 0 vol hors
+  bornes sur l'ensemble du jeu de données (durées bornées par construction, entre 60 et 780
+  minutes).
+
+**`ingest_passengers.ingest_gold` (`dim_passenger`)** :
+- avant construction : `pipeline_watermark` contient une entrée `passengers` (`_age_reference_date`,
+  sinon échec bruyant) ;
+- après construction : 0 ligne avec `age_bracket` NULL (`_check_age_bracket_quality`) ; affiche la
+  distribution par tranche à chaque reconstruction.
+
+**`ingest_bookings.ingest_gold` (`dim_date`, `fact_booking`, `agg_revenue_daily_airline`)** :
+- `fact_booking` compte exactement autant de lignes que `silver_bookings` (`_check_fact_integrity`)
+  — aucune ligne perdue ni dupliquée par les `LEFT JOIN` vers `dim_flight`/`dim_passenger`/
+  `dim_currency` ;
+- chaque clé étrangère du fait (`passenger_id`, `flight_id`, `departure_airport_id`,
+  `destination_airport_id`, `booking_date`, `flight_date`) trouve sa ligne dans la dimension
+  correspondante (même fonction) ;
+- `amount_eur` n'est jamais NULL, nul ou négatif (`_check_amount_eur`) ;
+- `SUM(nb_bookings)` et `SUM(revenue_eur)` de `agg_revenue_daily_airline` égalent respectivement
+  le nombre de lignes et `SUM(amount_eur)` de `fact_booking` (`_check_agg_matches_fact`) —
+  l'agrégat ne doit ni perdre ni dupliquer de réservations.
+
+**Recette gold complète, vérifiée par exécution** (entrepôt vide, `init` + 30 jours, 4 entités,
+avec `run_month.py`, le vrai script) :
+- exécution de bout en bout en **45 secondes**, 0 erreur, 0 avertissement gold (aucun contrôle
+  bloquant déclenché, aucun vol hors bornes IQR) ;
+- comptages finaux : `dim_airport` 81, `dim_flight` 714, `dim_passenger` 2 221, `dim_date` 73,
+  `fact_booking` 38 930 (= `silver_bookings`), `agg_revenue_daily_airline` 925 lignes ;
+- **idempotence** : second passage complet sur l'entrepôt déjà au 30/09 → 119 avertissements
+  (90 watermark + 29 rejeu tardif `bookings`, identiques à la recette silver de l'étape
+  précédente) et empreintes SHA-256 **identiques à l'octet** sur les 12 tables (4 silver +
+  `pipeline_watermark` + `dim_currency` + 6 gold), timestamps techniques compris ;
+- les 9 requêtes de `sql/analysis/queries_analyse.sql` exécutées sur le modèle gold donnent des
+  résultats cohérents (CA total 13 816 123,96 EUR sur `init` + septembre ; répartition des
+  réservations Economy > Premium Economy > Business > First ; durée moyenne de vol 400 à 470 min
+  selon la compagnie ; CA croissant avec la tranche d'âge), aucun résultat suspect.
+
 ### Non couvert à ce stade
 
 - Un échec **au milieu** de la transaction (après son ouverture) n'a pas été provoqué
@@ -423,7 +624,97 @@ au moment de la réservation.
 
 ## 8. Diagramme du modèle (Mermaid erDiagram)
 
-À compléter.
+Première version (modèle gold) ; sera affinée à l'étape 6 (notamment avec le détail des
+relations de `agg_revenue_daily_airline`, qui est un agrégat dérivé et non une table liée par
+clé étrangère au sens strict).
+
+```mermaid
+erDiagram
+    dim_airport {
+        varchar airport_id PK
+        varchar iata_code
+        varchar airport_name
+        varchar city
+        varchar country
+        boolean is_active
+        date deleted_date
+    }
+    dim_flight {
+        varchar flight_id PK
+        varchar flight_number
+        varchar airline
+        varchar origin_airport_id FK
+        varchar destination_airport_id FK
+        date flight_date
+        time departure_time
+        time arrival_time
+        varchar aircraft_type
+        boolean is_overnight
+        integer duration_minutes
+        boolean is_active
+        date deleted_date
+    }
+    dim_passenger {
+        varchar passenger_id PK
+        varchar first_name
+        varchar last_name
+        varchar gender
+        varchar nationality
+        date birth_date
+        date signup_date
+        varchar source_system
+        integer age
+        varchar age_bracket
+        date age_reference_date
+        boolean is_active
+        date deleted_date
+    }
+    dim_date {
+        date date_id PK
+        integer year
+        integer month
+        integer day
+        integer day_of_week
+        varchar day_of_week_name
+        boolean is_weekend
+        integer week_of_year
+    }
+    dim_currency {
+        varchar currency PK
+        double rate_to_eur
+    }
+    fact_booking {
+        varchar booking_id PK
+        varchar passenger_id FK
+        varchar flight_id FK
+        varchar departure_airport_id FK
+        varchar destination_airport_id FK
+        date booking_date FK
+        date flight_date FK
+        varchar seat_class
+        varchar booking_channel
+        varchar currency
+        decimal amount
+        decimal amount_eur
+        integer passenger_age_at_flight
+    }
+    agg_revenue_daily_airline {
+        date booking_date
+        varchar airline
+        integer nb_bookings
+        decimal revenue_eur
+        decimal avg_amount_eur
+    }
+
+    dim_passenger ||--o{ fact_booking : "passenger_id"
+    dim_flight ||--o{ fact_booking : "flight_id"
+    dim_airport ||--o{ fact_booking : "departure_airport_id"
+    dim_airport ||--o{ fact_booking : "destination_airport_id"
+    dim_date ||--o{ fact_booking : "booking_date"
+    dim_date ||--o{ fact_booking : "flight_date"
+    dim_currency ||--o{ fact_booking : "currency"
+    fact_booking }o--|| agg_revenue_daily_airline : "agrege par booking_date + airline"
+```
 
 ## 9. Limites connues
 
@@ -436,8 +727,13 @@ au moment de la réservation.
   (jour antérieur) n'est journalisé que sur la sortie standard (`WARNING`), pas dans une table de
   log dédiée — acceptable pour ce TP, mais à surveiller en production si `run_month.py` tourne de
   façon non interactive.
-- **Durée de vol sans fuseau horaire** (`flights.departure_time`/`arrival_time`) : limite déjà
-  identifiée, pertinente pour le calcul fait en gold (§ 5, à compléter).
+- **Durée de vol sans fuseau horaire** (`flights.departure_time`/`arrival_time`) : la source ne
+  fournit que des heures locales (`TIME`), sans fuseau ni date d'arrivée distincte. `duration_minutes`
+  (§ 5) suppose implicitement que le vol se déroule dans un seul fuseau ou que les heures sont déjà
+  ramenées à une référence commune — hypothèse raisonnable faute d'information supplémentaire,
+  mais non vérifiable avec les colonnes disponibles. Un vol transcontinental avec un changement de
+  fuseau notable pourrait donc afficher une durée légèrement fausse si les heures sources ne sont
+  pas déjà normalisées par le système amont.
 - **Avertissements `bookings` non persistés.** Comme pour le watermark, les avertissements
   (`airport_id` incohérent, référence à une dimension désactivée, etc.) ne sont journalisés que
   sur la sortie standard, pas dans une table dédiée — un rejeu tardif qui en produit (cf. § 7)
@@ -447,7 +743,19 @@ au moment de la réservation.
   toute ingestion) : appeler `ingest_bookings.ingest_silver` de façon isolée, avant cette
   initialisation, échoue avec une erreur DuckDB (table absente) plutôt qu'un message applicatif
   dédié — acceptable puisque `run_month.py` garantit toujours cet ordre.
-- Le modèle en étoile (gold, pour les 4 entités) reste à implémenter.
+- **Dimensions en SCD Type 1, pas d'historique.** `dim_flight`, `dim_passenger` et `dim_airport`
+  ne conservent que la valeur **courante** de chaque ligne (écrasement à chaque changement détecté
+  en silver). Un vol réservé dont l'horaire ou l'avion change après coup apparaît, dans
+  `fact_booking`, avec les valeurs **actuelles** du vol (via `dim_flight`), pas celles en vigueur
+  au moment de la réservation — `duration_minutes` d'une réservation ancienne peut donc refléter
+  un horaire différent de celui réellement vécu par le passager. C'est précisément l'objet du
+  bonus SCD2 (historisation avec `valid_from`/`valid_to`), non implémenté à ce stade.
+- **Date de référence de l'âge, dépendante du watermark `passengers`.** `age`/`age_bracket` dans
+  `dim_passenger` sont calculés par rapport à `pipeline_watermark.passengers.last_snapshot_date`,
+  pas à la date du jour. Si la couche silver `passengers` était en retard sur `flights`/`bookings`
+  (ex. après un échec partiel non rejoué), `age`/`age_bracket` refléteraient un âge légèrement
+  périmé par rapport aux réservations les plus récentes du fait — comportement voulu
+  (déterminisme, cf. § 5) mais à garder en tête en cas d'incident d'ingestion prolongé.
 
 ## 10. Exécution : comment lancer le projet
 
