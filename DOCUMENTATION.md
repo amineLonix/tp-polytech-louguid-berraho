@@ -605,17 +605,11 @@ grammaire et la lisibilité des deux schémas avant leur intégration ici.
 
 ## 10. Exécution
 
-**Depuis un clone propre :**
-
-```bash
-git clone <url-du-repo> && cd tp-polytech-louguid-berraho
-python3 -m venv venv
-source venv/Scripts/activate      # Git Bash sous Windows ; venv/bin/activate sous Linux/macOS
-pip install -r requirements.txt   # pandas + duckdb uniquement
-```
-
-Sous PowerShell : `python -m venv venv`, `.\venv\Scripts\Activate.ps1`, puis le même
-`pip install -r requirements.txt`.
+Installation, commandes de lancement, résultats attendus, relance et retour à zéro sont détaillés
+dans `GUIDE_LANCEMENT.md`, à la racine du repo (toutes les commandes y ont été vérifiées par
+exécution dans un clone isolé). Résumé : `pip install -r requirements.txt` puis
+`python ingestion/run_month.py` depuis la racine ; idempotent, régénère entièrement `bronze/` et
+`warehouse.duckdb` depuis un clone propre.
 
 **Versions testées** : duckdb 1.4.4 et 2.0.1, pandas 2.2 et 3.1 — les quatre combinaisons,
 exécution complète de `run_month.py` depuis un entrepôt vide, comptages identiques dans les
@@ -627,43 +621,3 @@ relevé depuis la borne d'origine (`duckdb>=0.10`), incompatible avec le code te
 texte de pandas ≥ 3 par `con.register()` ne sont prises en charge par DuckDB qu'à partir de,
 respectivement, 1.1.0 et 1.4.4. C'est, avec l'option (b) de `ingest_airports.ingest_silver`
 (§ 6), la seule modification apportée à un fichier fourni.
-
-**Rejouer tout septembre :**
-
-```bash
-python ingestion/run_month.py
-```
-
-Télécharge les 155 fichiers sources vers `bronze/` (une fois ; les lancements suivants ne
-retéléchargent que ce qui manque), construit `warehouse.duckdb`, traite couche par couche
-(bronze → silver → gold) `init` puis chacun des 30 jours. Durée observée sur un entrepôt vide,
-bronze déjà présent : 30 à 45 secondes selon la machine. Idempotent : un relancement sans
-modification ne change aucune donnée (§ 6, § 7), seulement des avertissements attendus sur les
-jours déjà couverts par le watermark.
-
-**Repartir de zéro (test de reproductibilité complète) :**
-
-```bash
-rm -rf bronze warehouse.duckdb      # Remove-Item -Recurse -Force bronze, warehouse.duckdb sous PowerShell
-python ingestion/run_month.py
-```
-
-Régénère bronze (re-téléchargement complet) et l'entrepôt depuis un état vide — le test qui
-garantit que rien d'indispensable n'a été committé par erreur.
-
-**Interroger l'entrepôt généré :**
-
-```bash
-python -c "import duckdb; print(duckdb.connect('warehouse.duckdb').sql('SHOW ALL TABLES'))"
-```
-
-Requêtes d'exploration du modèle gold : `sql/analysis/queries_analyse.sql` (non rendues,
-indicatives).
-
-**Backfill d'un jour antérieur au watermark :** pas de correction incrémentale (§ 6, § 9) —
-supprimer `warehouse.duckdb` (`bronze/` reste la source de vérité locale, pas besoin d'être
-régénéré) puis relancer `python ingestion/run_month.py` pour rejouer tout l'historique depuis
-bronze jusqu'à l'état final.
-
-`bronze/` et `warehouse.duckdb` sont exclus par `.gitignore` : tout se régénère en relançant
-`run_month.py` depuis un clone propre du repo.
