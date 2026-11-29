@@ -1,7 +1,6 @@
 """
 Ingestion de l'entité `passengers` : deux sources (EN/FR, deux schémas) unifiées en une seule
-table silver, sur le modèle de `ingest_flights.py` (snapshot complet → upsert + désactivation,
-option (b), watermark, garde-fou de volume).
+table silver, sur le modèle de `ingest_flights.py` (snapshot complet → upsert + désactivation, watermark, garde-fou de volume).
 """
 from datetime import date
 
@@ -166,7 +165,7 @@ def ingest_silver(day: date = None, init: bool = False):
 
         con.register("snapshot", snapshot)
         try:
-            # Même pattern que flights (option b) : le DO UPDATE ne se déclenche que si une
+            # Même pattern que flights le DO UPDATE ne se déclenche que si une
             # colonne métier diffère ou si la ligne était inactive.
             insert_cols_sql = ", ".join(PASSENGER_BUSINESS_COLS)
             select_cols_sql = ", ".join(
@@ -253,7 +252,7 @@ def ingest_gold():
     "anniversaire de l'année de référence" : évite tout problème avec les naissances un 29
     février (reconstruire une date invalide dans une année non bissextile), vérifié sur des cas
     limites (anniversaire la veille/le jour même/le lendemain de la référence, naissance un 29
-    février) — cf. DOCUMENTATION.md § 9.
+    février)
     """
     con = get_connection()
     try:
