@@ -1,6 +1,6 @@
 # STRUCTURE.md — Carte du projet
 
-Vue d'ensemble du repo : à quoi sert chaque dossier et chaque fichier, en lien avec le barème du TP.
+Vue d'ensemble du repo : à quoi sert chaque dossier et chaque fichier
 
 ## Arborescence
 
@@ -32,7 +32,7 @@ tp-polytech-louguid-berraho/
 ### Les 4 scripts `ingest_*.py`, fonction par fonction
 
 | Script | Fonction | Produit |
-|---|---|---|---|
+|---|---|---|
 | `ingest_airports.py` | `ingest_bronze(day, init)` | `bronze/init/airports.csv` ou `bronze/2025-09/airports_<date>.csv` | 
 | | `ingest_silver(day, init)` | Table `silver_airports` (upsert + désactivation) | 
 | | `ingest_gold()` | Table `dim_airport` | 
