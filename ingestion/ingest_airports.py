@@ -73,7 +73,7 @@ def ingest_silver(day: date = None, init: bool = False):
 
         # Watermark : un snapshot antérieur au dernier déjà appliqué est ignoré (avertissement,
         # aucune écriture, aucune exception) plutôt que de désactiver à tort des clés apparues
-        # depuis (cf. DOCUMENTATION.md § 6). Vérifié avant même de lire le fichier bronze.
+        # depuis. Vérifié avant même de lire le fichier bronze.
         if not check_watermark(con, ENTITY_NAME, snapshot_date, day_label):
             return
 
@@ -92,7 +92,7 @@ def ingest_silver(day: date = None, init: bool = False):
             # Upsert : on insère les nouvelles lignes, on met à jour celles dont la clé existe déjà.
             # insert_timestamp n'apparaît PAS dans le SET du conflit : sur un conflit (ligne déjà
             # connue), on veut garder sa valeur d'origine, pas l'écraser.
-            # Option (b) : le DO UPDATE ne se déclenche que si au moins une colonne métier diffère
+            # le DO UPDATE ne se déclenche que si au moins une colonne métier diffère
             # (IS DISTINCT FROM face aux NULL) ou si la ligne était inactive (réactivation). Rejouer
             # un jour sans changement réel laisse donc la ligne strictement identique,
             # update_timestamp compris — contrairement à un DO UPDATE sans WHERE, qui le
@@ -122,7 +122,6 @@ def ingest_silver(day: date = None, init: bool = False):
             # peuvent déjà les référencer). deleted_date prend la date du jour où la disparition
             # est constatée, et ne bougera plus ensuite. Ne cible que les lignes encore actives :
             # une ligne déjà inactive ne doit pas voir son update_timestamp bouger pour rien
-            # (même logique que l'option (b) ci-dessus, côté désactivation).
             con.execute(
                 """
                 UPDATE silver_airports SET is_active = false, deleted_date = ?, update_timestamp = now()
