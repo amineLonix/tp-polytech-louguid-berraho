@@ -112,7 +112,7 @@ apparaissent (**119** sur l'exécution de vérification) — attendus et sans co
   snapshot connu pour `airports`/`flights`/`passengers`, donc ignoré sans écriture ;
 - le reste vient du contrôle « rejeu tardif » de `bookings` (références à des vols déjà modifiés
   depuis la réservation) — un avertissement, jamais un blocage, car `bookings` est insensible à
-  l'ordre de rejeu (voir `DOCUMENTATION.md` § 6).
+  l'ordre de rejeu).
 
 **Repartir de zéro** (test de reproductibilité complète) :
 ```bash
@@ -130,5 +130,4 @@ Re-télécharge les 155 fichiers et reconstruit l'entrepôt depuis un état vide
 - **Mauvais dossier de lancement** : toujours lancer `python ingestion/run_month.py` depuis la
   racine du repo (celle qui contient `requirements.txt` et `sql/`), pas depuis `ingestion/`.
 - **DuckDB trop ancien** (`< 1.4.4`) : erreurs sur le `CAST` des heures de vol ou la lecture des
-  colonnes pandas ≥ 3 — réinstaller via `pip install -r requirements.txt` (voir
-  `DOCUMENTATION.md` § 10 pour le détail des versions testées).
+  colonnes pandas ≥ 3 — réinstaller via `pip install -r requirements.txt`.
