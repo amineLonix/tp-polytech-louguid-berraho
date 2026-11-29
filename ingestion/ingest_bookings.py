@@ -2,8 +2,7 @@
 Ingestion de l'entité `bookings`. Contrairement aux trois autres entités (snapshots complets),
 le fichier du jour est un DELTA IMMUABLE : chaque fichier journalier ne contient que les
 réservations faites ce jour-là, et une réservation déjà vue ne doit jamais changer de valeur.
-Stratégie de chargement : insert idempotent par `booking_id`, sans watermark ni désactivation
-(cf. DOCUMENTATION.md § 6 pour la justification).
+Stratégie de chargement : insert idempotent par `booking_id`, sans watermark ni désactivation.
 """
 from datetime import date
 
@@ -38,7 +37,7 @@ BOOKING_SNAPSHOT_COLS = ["booking_id"] + BOOKING_COLS
 # flottant, et CAST échoue plutôt que de masquer une date invalide).
 SQL_TYPE_OVERRIDES = {"amount": "DECIMAL(10,2)", "booking_date": "DATE"}
 
-# Valeurs observées pendant l'exploration (cf. CLAUDE.md § Décisions actées) : contrairement au
+# Valeurs observées pendant l'exploration contrairement au
 # genre des passagers, ce ne sont pas des dictionnaires fermés documentés par le dataset — une
 # valeur inattendue est donc un avertissement, pas un rejet.
 KNOWN_SEAT_CLASSES = {"Economy", "Premium Economy", "Business", "First"}
@@ -193,8 +192,8 @@ def _warn_soft_checks(
     airport_status: dict,
 ) -> None:
     """Avertissements non bloquants : dépendent d'attributs d'autres dimensions qui peuvent avoir
-    changé après la réservation (vol modifié, dimension désactivée depuis) — comptés et affichés,
-    jamais bloquants (cf. DOCUMENTATION.md § 7)."""
+    changé après la réservation (vol modifié, dimension désactivée depuis) - comptés et affichés,
+    jamais bloquants """
     flights = pd.DataFrame(
         con.execute(
             "SELECT flight_id, origin_airport_id, flight_date FROM silver_flights"
@@ -247,7 +246,7 @@ def _warn_soft_checks(
 def ingest_silver(day: date = None, init: bool = False):
     """Relit le delta du jour depuis bronze/ (jamais de téléchargement) et l'insère dans
     silver_bookings. Ni watermark ni désactivation : contrairement aux snapshots complets, un
-    delta immuable est insensible à l'ordre de rejeu (cf. DOCUMENTATION.md § 6)."""
+    delta immuable est insensible à l'ordre de rejeu."""
     day_label = "init" if init else day.isoformat()
 
     con = get_connection()
