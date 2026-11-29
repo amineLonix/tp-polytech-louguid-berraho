@@ -28,44 +28,23 @@ tp-polytech-louguid-berraho/
 └── venv/                         # [généré, non versionné] environnement virtuel Python
 ```
 
-## Fichiers et dossiers
-
-| Fichier / dossier | Rôle | Origine | Critère du barème |
-|---|---|---|---|
-| `README.md` | Énoncé officiel du TP | Fourni | support / non noté |
-| `DOCUMENTATION.md` | Justification des choix de modélisation et de chargement, diagrammes, limites connues | Écrit par nous | Documentation 5 pts |
-| `STRUCTURE.md` | Carte du projet | Écrit par nous | support / non noté |
-| `GUIDE_LANCEMENT.md` | Guide de lancement et de vérification | Écrit par nous | support / non noté |
-| `requirements.txt` | Dépendances Python | Fourni, une borne modifiée par nous (voir plus bas) | support / non noté |
-| `.gitignore` | Exclusions git | Fourni | support / non noté |
-| `ingestion/common.py` | Fonctions partagées par les 4 scripts (téléchargement, lecture bronze, validation de schéma, watermark, garde-fou de volume) | `get_connection` fourni, reste écrit par nous | Bronze 5 pts / Silver 5 pts |
-| `ingestion/ingest_airports.py` | Ingestion de l'entité aéroports, modèle de référence pour les 3 autres | `ingest_silver`/`ingest_gold` fournis (silver modifié par nous, voir plus bas), `ingest_bronze` écrit par nous | Bronze 5 pts / Silver 5 pts / Gold 5 pts |
-| `ingestion/ingest_flights.py` | Ingestion de l'entité vols | Écrit par nous | Bronze 5 pts / Silver 5 pts / Gold 5 pts |
-| `ingestion/ingest_passengers.py` | Ingestion de l'entité passagers | Écrit par nous | Bronze 5 pts / Silver 5 pts / Gold 5 pts |
-| `ingestion/ingest_bookings.py` | Ingestion de l'entité réservations, construction du fait et de l'agrégat | Écrit par nous | Bronze 5 pts / Silver 5 pts / Gold 5 pts |
-| `ingestion/run_month.py` | Orchestre le rejeu de septembre 2025 couche par couche | Fourni, non modifié | support / non noté |
-| `sql/init/dim_currency.sql` | Taux de change de référence | Fourni, non modifié | support / non noté |
-| `sql/analysis/queries_analyse.sql` | Idées de requêtes d'analyse | Fourni (énoncés), non rendu | support / non noté |
-| `bronze/` | CSV bruts, tels que téléchargés | Généré par `ingest_bronze` | Bronze 5 pts (contenu) |
-| `warehouse.duckdb` | Entrepôt DuckDB (silver + gold + tables techniques) | Généré par le pipeline | Silver 5 pts / Gold 5 pts (contenu) |
-| `venv/` | Environnement virtuel Python | Généré par `python -m venv` | support / non noté |
 
 ### Les 4 scripts `ingest_*.py`, fonction par fonction
 
-| Script | Fonction | Produit | Critère |
+| Script | Fonction | Produit |
 |---|---|---|---|
-| `ingest_airports.py` | `ingest_bronze(day, init)` | `bronze/init/airports.csv` ou `bronze/2025-09/airports_<date>.csv` | Bronze 5 pts |
-| | `ingest_silver(day, init)` | Table `silver_airports` (upsert + désactivation) | Silver 5 pts |
-| | `ingest_gold()` | Table `dim_airport` | Gold 5 pts |
-| `ingest_flights.py` | `ingest_bronze(day, init)` | `bronze/.../flights*.csv` | Bronze 5 pts |
-| | `ingest_silver(day, init)` | Table `silver_flights` (upsert + désactivation) | Silver 5 pts |
-| | `ingest_gold()` | Table `dim_flight` (+ `duration_minutes`, `is_overnight`) | Gold 5 pts |
-| `ingest_passengers.py` | `ingest_bronze(day, init)` | `bronze/.../passengers_en*.csv` et `passengers_fr*.csv` | Bronze 5 pts |
-| | `ingest_silver(day, init)` | Table `silver_passengers` (unification EN+FR, upsert + désactivation) | Silver 5 pts |
-| | `ingest_gold()` | Table `dim_passenger` (+ `age`, `age_bracket`, `age_reference_date`) | Gold 5 pts |
-| `ingest_bookings.py` | `ingest_bronze(day, init)` | `bronze/.../bookings*.csv` | Bronze 5 pts |
-| | `ingest_silver(day, init)` | Table `silver_bookings` (insert idempotent) | Silver 5 pts |
-| | `ingest_gold()` | Tables `dim_date`, `fact_booking` (+ `amount_eur`, `passenger_age_at_flight`), `agg_revenue_daily_airline` | Gold 5 pts |
+| `ingest_airports.py` | `ingest_bronze(day, init)` | `bronze/init/airports.csv` ou `bronze/2025-09/airports_<date>.csv` | 
+| | `ingest_silver(day, init)` | Table `silver_airports` (upsert + désactivation) | 
+| | `ingest_gold()` | Table `dim_airport` | 
+| `ingest_flights.py` | `ingest_bronze(day, init)` | `bronze/.../flights*.csv` |
+| | `ingest_silver(day, init)` | Table `silver_flights` (upsert + désactivation) | 
+| | `ingest_gold()` | Table `dim_flight` (+ `duration_minutes`, `is_overnight`) |
+| `ingest_passengers.py` | `ingest_bronze(day, init)` | `bronze/.../passengers_en*.csv` et `passengers_fr*.csv` |
+| | `ingest_silver(day, init)` | Table `silver_passengers` (unification EN+FR, upsert + désactivation) |
+| | `ingest_gold()` | Table `dim_passenger` (+ `age`, `age_bracket`, `age_reference_date`) |
+| `ingest_bookings.py` | `ingest_bronze(day, init)` | `bronze/.../bookings*.csv` | 
+| | `ingest_silver(day, init)` | Table `silver_bookings` (insert idempotent) | 
+| | `ingest_gold()` | Tables `dim_date`, `fact_booking` (+ `amount_eur`, `passenger_age_at_flight`), `agg_revenue_daily_airline` | 
 
 ## Tables de `warehouse.duckdb`, par couche
 
@@ -86,13 +65,13 @@ tp-polytech-louguid-berraho/
 
 ## Éléments non versionnés
 
-`bronze/`, `warehouse.duckdb` et `venv/` sont exclus par `.gitignore` : ce sont des artefacts **générés**, entièrement reconstructibles en relançant `ingestion/run_month.py` depuis un clone propre (voir `GUIDE_LANCEMENT.md`). Les committer gonflerait le repo pour rien et créerait un risque de divergence entre le code et des données figées.
+`bronze/`, `warehouse.duckdb` et `venv/` sont exclus par `.gitignore` : ce sont des artefacts **générés**, entièrement reconstructibles en relançant `ingestion/run_month.py` depuis un clone propre (voir `GUIDE_LANCEMENT.md`). 
 
 ## Modifications apportées à des fichiers fournis
 
-| Fichier | Modification | Raison (en une ligne) |
+| Fichier | Modification | Raison |
 |---|---|---|
-| `ingestion/ingest_airports.py` (`ingest_silver`) | `update_timestamp` ne bouge plus que si une valeur a réellement changé (option b) | Rejouer un jour sans changement laisse la ligne strictement identique — voir `DOCUMENTATION.md` § 6 |
-| `requirements.txt` | Borne relevée à `duckdb>=1.4.4` (depuis `duckdb>=0.10`) | Versions antérieures incompatibles avec le code tel qu'écrit (`CAST` vers `TIME`, lecture pandas ≥ 3) — voir `DOCUMENTATION.md` § 10 |
+| `ingestion/ingest_airports.py` (`ingest_silver`) | `update_timestamp` ne bouge plus que si une valeur a réellement changé | Rejouer un jour sans changement laisse la ligne strictement identique. |
+| `requirements.txt` | Borne relevée à `duckdb>=1.4.4` (depuis `duckdb>=0.10`) | Versions antérieures incompatibles avec le code tel qu'écrit |
 
-Aucun autre fichier fourni n'a été modifié.
+
