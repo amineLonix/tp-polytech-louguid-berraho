@@ -1,6 +1,6 @@
 """
 Ingestion de l'entité `flights`, sur le modèle de `ingest_airports.py` (snapshot complet →
-upsert + désactivation, option (b) pour les timestamps).
+upsert + désactivation).
 """
 from datetime import date
 
@@ -96,7 +96,7 @@ def ingest_silver(day: date = None, init: bool = False):
 
         con.register("snapshot", df)
         try:
-            # Même pattern qu'airports (option b) : le DO UPDATE ne se déclenche que si une
+            # Même pattern qu'airports : le DO UPDATE ne se déclenche que si une
             # colonne métier diffère ou si la ligne était inactive. insert_cols_sql fixe l'ordre
             # des colonnes ; select_cols_sql applique le CAST DATE/TIME nécessaire sur les mêmes
             # colonnes, dans le même ordre, pour que l'INSERT reste positionnel et cohérent.
@@ -196,8 +196,7 @@ def ingest_gold():
 
     Durée de vol : arrival_time - departure_time en minutes ; si arrival_time < departure_time,
     le vol franchit minuit (is_overnight = true) et on ajoute 24h (1 440 min) avant de calculer
-    la différence — hypothèse nécessaire en l'absence de fuseau horaire dans la source (limite
-    documentée dans DOCUMENTATION.md § 9). 27,2 % des vols actifs ont arrival_time < departure_time
+    la différence — hypothèse nécessaire en l'absence de fuseau horaire dans la source. 27,2 % des vols actifs ont arrival_time < departure_time
     (cf. exploration) : un cas trop fréquent pour être une anomalie, c'est un vol de nuit normal.
     """
     con = get_connection()
